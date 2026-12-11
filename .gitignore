@@ -1,0 +1,30 @@
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+*credentials*
+*secret*
+*.pem
+*.key
+
+# Local Python artifacts
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.pytest_cache/
+.venv/
+venv/
+
+# Local data and generated outputs
+data/raw/
+data/interim/
+data/processed/
+outputs/
+reports/generated/
+*.parquet
+*.feather
+
+# OS/editor files
+.DS_Store
+Thumbs.db
+.vscode/
