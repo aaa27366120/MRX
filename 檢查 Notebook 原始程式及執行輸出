@@ -1,0 +1,5001 @@
+串流輸出內容已截斷至最後 5000 行。
+    )
+
+    if time_col is None:
+        raise ValueError(f"{label} 找不到時間欄位")
+
+    df["date"] = pd.to_datetime(
+        df[time_col], utc=True, errors="coerce"
+    ).dt.normalize()
+
+    if "close" not in df.columns:
+        raise ValueError(f"{label} 找不到 close 欄位")
+
+    df["close"] = pd.to_numeric(
+        df["close"], errors="coerce"
+    )
+
+    return df[["date", "close"]].dropna().rename(
+        columns={"close": f"{label.lower()}_close"}
+    )
+
+for symbol, cfg in configs.items():
+
+    print("\n" + "=" * 100)
+    print(symbol)
+    print("=" * 100)
+
+    # B equity
+    b = pd.read_csv(
+        B_DIR / f"{symbol}_B_BREAKOUT_EMA_equity.csv"
+    )
+
+    b["date"] = pd.to_datetime(
+        b["date"], utc=True
+    ).dt.normalize()
+
+    # Spot
+    spot = load_price(
+        SPOT_DIR / f"{symbol}_1d_standardized.csv",
+        "SPOT"
+    )
+
+    # UM
+    um = load_price(
+        UM_DIR / f"{symbol}_1d_um_standardized.csv",
+        "UM"
+    )
+
+    # 合併
+    df = (
+        b.merge(spot, on="date", how="left")
+         .merge(um, on="date", how="left")
+         .sort_values("date")
+         .reset_index(drop=True)
+    )
+
+    entry_date = pd.Timestamp(
+        cfg["entry_date"], tz="UTC"
+    )
+
+    entry_price = cfg["entry_price"]
+
+    # 只分析真正持倉期間
+    df = df[df["date"] >= entry_date].copy()
+
+    entry_row = df[df["date"] == entry_date]
+
+    if entry_row.empty:
+        print("找不到進場日")
+        continue
+
+    balance = float(entry_row.iloc[0]["balance"])
+    theoretical_qty = balance / entry_price
+
+    df["theoretical_qty"] = theoretical_qty
+
+    # 空單理論 UPNL
+    df["spot_theoretical"] = (
+        theoretical_qty *
+        (entry_price - df["spot_close"])
+    )
+
+    df["um_theoretical"] = (
+        theoretical_qty *
+        (entry_price - df["um_close"])
+    )
+
+    actual = df["unrealized_pnl"]
+
+    # 反推隱含持倉數量
+    denominator = entry_price - df["spot_close"]
+
+    df["implied_qty"] = np.where(
+        denominator.abs() > 1e-10,
+        actual / denominator,
+        np.nan
+    )
+
+    # 反推價格基準
+    df["implied_price"] = (
+        entry_price - actual / theoretical_qty
+    )
+
+    # 理論數量與隱含數量差異
+    df["qty_difference"] = (
+        df["implied_qty"] - theoretical_qty
+    )
+
+    df["spot_residual"] = (
+        actual - df["spot_theoretical"]
+    )
+
+    print("\n【價格資料合併完整性】")
+    print("Spot 缺失：", df["spot_close"].isna().sum())
+    print("UM 缺失：", df["um_close"].isna().sum())
+
+    print("\n【理論持倉數量】")
+    print("進場資金：", balance)
+    print("進場價格：", entry_price)
+    print("理論數量：", theoretical_qty)
+
+    print("\n【每日隱含持倉數量統計】")
+    print(
+        df["implied_qty"].describe(
+            percentiles=[0.1, 0.25, 0.5, 0.75, 0.9]
+        )
+    )
+
+    print("\n【逐日反推結果】")
+
+    cols = [
+        "date",
+        "unrealized_pnl",
+        "spot_close",
+        "um_close",
+        "spot_theoretical",
+        "implied_qty",
+        "qty_difference",
+        "implied_price",
+        "spot_residual"
+    ]
+
+    print(df[cols].to_string(index=False))
+
+    print("\n【誤差統計】")
+    print("Spot 殘差 MAE：",
+          df["spot_residual"].abs().mean())
+
+    print("Spot 殘差平均：",
+          df["spot_residual"].mean())
+
+    print("隱含數量標準差：",
+          df["implied_qty"].std())
+
+    print("隱含價格平均：",
+          df["implied_price"].mean())
+
+
+====================================================================================================
+CELL INDEX：288
+命中關鍵字： ['B_BREAKOUT_EMA', 'B_BREAKOUT', 'filter_comparison_final_check']
+----------------------------------------------------------------------------------------------------
+
+import pandas as pd
+import requests
+import zipfile
+from io import BytesIO
+from pathlib import Path
+
+ROOT = Path("/content/drive/MyDrive/MRX")
+
+CONFIG = {
+    "BTCUSDT": {
+        "entry_date": "2026-11-20",
+        "entry_price": 61959.30,
+    },
+    "ETHUSDT": {
+        "entry_date": "2026-11-21",
+        "entry_price": 1622.02,
+    }
+}
+
+BASE = "https://data.binance.vision/data/futures/um/daily/markPriceKlines"
+
+for symbol, cfg in CONFIG.items():
+
+    print("\n" + "=" * 100)
+    print(symbol)
+    print("=" * 100)
+
+    frames = []
+
+    start = pd.Timestamp("2026-11-20")
+    end = pd.Timestamp("2026-12-07")
+
+    for day in pd.date_range(start, end):
+
+        date_str = day.strftime("%Y-%m-%d")
+
+        filename = f"{symbol}-1d-{date_str}.zip"
+
+        url = (
+            f"{BASE}/{symbol}/1d/{filename}"
+        )
+
+        try:
+            r = requests.get(url, timeout=30)
+
+            if r.status_code != 200:
+                print(date_str, "HTTP", r.status_code)
+                continue
+
+            with zipfile.ZipFile(BytesIO(r.content)) as z:
+                csv_name = z.namelist()[0]
+
+                with z.open(csv_name) as f:
+                    temp = pd.read_csv(f)
+
+            frames.append(temp)
+
+        except Exception as e:
+            print(date_str, "錯誤：", repr(e))
+
+    if not frames:
+        print("沒有取得 Mark Price 資料")
+        continue
+
+    mark = pd.concat(frames, ignore_index=True)
+
+    print("\nMark Price 原始欄位：")
+    print(mark.columns.tolist())
+
+    # 清理欄位名稱
+    mark.columns = [
+        str(c).strip().lower().replace(" ", "_")
+        for c in mark.columns
+    ]
+
+    # 如果官方檔案沒有欄名，使用標準欄位
+    if "open_time" not in mark.columns:
+        mark = pd.concat(frames, ignore_index=True)
+        mark.columns = [
+            "open_time", "open", "high",
+            "low", "close", "ignore"
+        ]
+
+    mark["date"] = pd.to_datetime(
+        pd.to_numeric(mark["open_time"]),
+        unit="ms",
+        utc=True
+    ).dt.normalize()
+
+    mark["mark_close"] = pd.to_numeric(
+        mark["close"]
+    )
+
+    # 讀取原始 B Equity
+    equity_path = (
+        ROOT / "outputs/out_of_sample/"
+        "filter_comparison_final_check/"
+        f"{symbol}_B_BREAKOUT_EMA_equity.csv"
+    )
+
+    equity = pd.read_csv(equity_path)
+
+    equity["date"] = pd.to_datetime(
+        equity["date"],
+        utc=True
+    ).dt.normalize()
+
+    equity["unrealized_pnl"] = pd.to_numeric(
+        equity["unrealized_pnl"]
+    )
+
+    equity["balance"] = pd.to_numeric(
+        equity["balance"]
+    )
+
+    # 合併資料
+    result = equity.merge(
+        mark[["date", "mark_close"]],
+        on="date",
+        how="left"
+    )
+
+    # 同時取得 UM Close
+    um_path = (
+        ROOT / "data/processed/binance_um/"
+        f"{symbol}_1d_um_standardized.csv"
+    )
+
+    um = pd.read_csv(um_path)
+
+    um["date"] = pd.to_datetime(
+        um["open_time_utc"],
+        utc=True
+    ).dt.normalize()
+
+    um["um_close"] = pd.to_numeric(
+        um["close"]
+    )
+
+    result = result.merge(
+        um[["date", "um_close"]],
+        on="date",
+        how="left"
+    )
+
+    entry_price = cfg["entry_price"]
+    entry_date = pd.Timestamp(
+        cfg["entry_date"], tz="UTC"
+    )
+
+    capital = result.loc[
+        result["date"] == entry_date,
+        "balance"
+    ].iloc[0]
+
+    theoretical_qty = capital / entry_price
+
+    result = result[
+        (result["date"] >= entry_date) &
+        (result["date"] <= pd.Timestamp(
+            "2026-12-07", tz="UTC"
+        ))
+    ].copy()
+
+    # 空單理論 UPNL
+    result["mark_theoretical"] = (
+        theoretical_qty *
+        (entry_price - result["mark_close"])
+    )
+
+    result["um_theoretical"] = (
+        theoretical_qty *
+        (entry_price - result["um_close"])
+    )
+
+    result["mark_error"] = (
+        result["unrealized_pnl"] -
+        result["mark_theoretical"]
+    )
+
+    result["um_error"] = (
+        result["unrealized_pnl"] -
+        result["um_theoretical"]
+    )
+
+    print("\n理論持倉數量：", theoretical_qty)
+    print("Mark Price 缺失筆數：", result["mark_close"].isna().sum())
+
+    print("\n逐日比較：")
+
+    cols = [
+        "date",
+        "unrealized_pnl",
+        "mark_close",
+        "um_close",
+        "mark_theoretical",
+        "um_theoretical",
+        "mark_error",
+        "um_error"
+    ]
+
+    print(result[cols].to_string(index=False))
+
+    print("\n誤差比較：")
+
+    for name, col in [
+        ("Mark Price", "mark_error"),
+        ("UM Close", "um_error")
+    ]:
+
+        valid = result[col].dropna()
+
+        if len(valid) == 0:
+            print(name, "沒有有效資料")
+            continue
+
+        print(
+            name,
+            "| MAE:", valid.abs().mean(),
+            "| RMSE:", (valid.pow(2).mean()) ** 0.5,
+            "| Mean Error:", valid.mean()
+        )
+
+
+====================================================================================================
+CELL INDEX：289
+命中關鍵字： ['B_BREAKOUT_EMA', 'B_BREAKOUT', 'filter_comparison_final_check']
+----------------------------------------------------------------------------------------------------
+
+import pandas as pd
+import numpy as np
+from pathlib import Path
+
+ROOT = Path("/content/drive/MyDrive/MRX")
+
+CONFIG = {
+    "BTCUSDT": {
+        "entry_date": "2026-11-20",
+        "entry_price": 61959.30,
+    },
+    "ETHUSDT": {
+        "entry_date": "2026-11-21",
+        "entry_price": 1622.02,
+    }
+}
+
+for symbol, cfg in CONFIG.items():
+
+    print("\n" + "=" * 100)
+    print(symbol)
+    print("=" * 100)
+
+    equity_path = (
+        ROOT / "outputs/out_of_sample/"
+        "filter_comparison_final_check/"
+        f"{symbol}_B_BREAKOUT_EMA_equity.csv"
+    )
+
+    um_path = (
+        ROOT / "data/processed/binance_um/"
+        f"{symbol}_1d_um_standardized.csv"
+    )
+
+    equity = pd.read_csv(equity_path)
+    um = pd.read_csv(um_path)
+
+    equity["date"] = pd.to_datetime(
+        equity["date"], utc=True
+    ).dt.normalize()
+
+    um["date"] = pd.to_datetime(
+        um["open_time_utc"], utc=True
+    ).dt.normalize()
+
+    um["um_close"] = pd.to_numeric(um["close"])
+
+    equity["unrealized_pnl"] = pd.to_numeric(
+        equity["unrealized_pnl"]
+    )
+
+    data = equity.merge(
+        um[["date", "um_close"]],
+        on="date",
+        how="inner"
+    )
+
+    entry_date = pd.Timestamp(
+        cfg["entry_date"], tz="UTC"
+    )
+
+    data = data[
+        (data["date"] >= entry_date) &
+        (data["date"] <= pd.Timestamp(
+            "2026-12-07", tz="UTC"
+        ))
+    ].copy()
+
+    data = data.dropna(
+        subset=["unrealized_pnl", "um_close"]
+    )
+
+    # 線性回歸：UPNL = intercept + slope * UM Close
+    x = data["um_close"].to_numpy()
+    y = data["unrealized_pnl"].to_numpy()
+
+    slope, intercept = np.polyfit(x, y, 1)
+
+    estimated_qty = -slope
+    estimated_entry_price = intercept / estimated_qty
+
+    predicted = intercept + slope * x
+    residual = y - predicted
+
+    # 原始理論數量
+    capital = data.loc[
+        data["date"] == entry_date,
+        "balance"
+    ].iloc[0]
+
+    theoretical_qty = capital / cfg["entry_price"]
+
+    # 原始理論公式預測
+    theoretical = theoretical_qty * (
+        cfg["entry_price"] - x
+    )
+
+    print("\n【反推結果】")
+
+    print("資料筆數：", len(data))
+    print("理論持倉數量：", theoretical_qty)
+    print("回歸反推持倉數量：", estimated_qty)
+
+    print("理論進場價格：", cfg["entry_price"])
+    print("回歸反推進場價格：", estimated_entry_price)
+
+    print(
+        "持倉數量差異百分比：",
+        (estimated_qty / theoretical_qty - 1) * 100
+    )
+
+    print(
+        "進場價格差異：",
+        estimated_entry_price - cfg["entry_price"]
+    )
+
+    print("\n【回歸模型誤差】")
+
+    print("MAE：", np.abs(residual).mean())
+    print("RMSE：", np.sqrt(np.mean(residual ** 2)))
+    print("最大絕對誤差：", np.abs(residual).max())
+
+    print("\n【原始理論公式誤差】")
+
+    original_error = y - theoretical
+
+    print("MAE：", np.abs(original_error).mean())
+    print("RMSE：", np.sqrt(np.mean(original_error ** 2)))
+
+    print("\n【每日回歸殘差】")
+
+    data["predicted_upnl"] = predicted
+    data["residual"] = residual
+
+    print(
+        data[
+            ["date", "unrealized_pnl", "um_close",
+             "predicted_upnl", "residual"]
+        ].to_string(index=False)
+    )
+
+
+====================================================================================================
+CELL INDEX：290
+命中關鍵字： ['B_BREAKOUT_EMA', 'B_BREAKOUT', 'filter_comparison_final_check']
+----------------------------------------------------------------------------------------------------
+
+import pandas as pd
+import numpy as np
+from pathlib import Path
+
+ROOT = Path("/content/drive/MyDrive/MRX")
+
+CONFIG = {
+    "BTCUSDT": {
+        "entry_date": "2026-11-20",
+        "entry_price": 61959.30,
+    },
+    "ETHUSDT": {
+        "entry_date": "2026-11-21",
+        "entry_price": 1622.02,
+    }
+}
+
+folder = (
+    ROOT / "outputs/out_of_sample/"
+    "filter_comparison_final_check"
+)
+
+for symbol, cfg in CONFIG.items():
+
+    print("\n" + "=" * 100)
+    print(symbol)
+    print("=" * 100)
+
+    eq = pd.read_csv(
+        folder / f"{symbol}_B_BREAKOUT_EMA_equity.csv"
+    )
+
+    um = pd.read_csv(
+        ROOT / "data/processed/binance_um/"
+        f"{symbol}_1d_um_standardized.csv"
+    )
+
+    eq["date"] = pd.to_datetime(
+        eq["date"], utc=True
+    ).dt.normalize()
+
+    um["date"] = pd.to_datetime(
+        um["open_time_utc"], utc=True
+    ).dt.normalize()
+
+    eq["unrealized_pnl"] = pd.to_numeric(
+        eq["unrealized_pnl"]
+    )
+
+    um["close"] = pd.to_numeric(um["close"])
+    um["open"] = pd.to_numeric(um["open"])
+
+    df = eq.merge(
+        um[["date", "open", "close"]],
+        on="date",
+        how="inner"
+    )
+
+    entry_date = pd.Timestamp(
+        cfg["entry_date"], tz="UTC"
+    )
+
+    df = df[df["date"] >= entry_date].copy()
+
+    entry_price = cfg["entry_price"]
+
+    capital = df.loc[
+        df["date"] == entry_date, "balance"
+    ].iloc[0]
+
+    theoretical_qty = capital / entry_price
+
+    # 固定真實進場價格，反推每天隱含數量
+    df["implied_qty"] = (
+        df["unrealized_pnl"] /
+        (entry_price - df["close"])
+    )
+
+    df["theoretical_qty"] = theoretical_qty
+
+    df["qty_diff"] = (
+        df["implied_qty"] - theoretical_qty
+    )
+
+    df["qty_diff_pct"] = (
+        df["qty_diff"] / theoretical_qty * 100
+    )
+
+    # 以理論數量計算每日損益
+    df["theoretical_upnl"] = (
+        theoretical_qty *
+        (entry_price - df["close"])
+    )
+
+    df["residual"] = (
+        df["unrealized_pnl"] -
+        df["theoretical_upnl"]
+    )
+
+    print("理論持倉數量：", theoretical_qty)
+
+    print("\n隱含持倉數量統計：")
+    print(df["implied_qty"].describe())
+
+    print("\n持倉數量差異百分比：")
+    print(df["qty_diff_pct"].describe())
+
+    print("\n逐日結果：")
+    print(
+        df[[
+            "date",
+            "unrealized_pnl",
+            "close",
+            "implied_qty",
+            "qty_diff_pct",
+            "residual"
+        ]].to_string(index=False)
+    )
+
+    print("\n持倉數量是否接近固定值：")
+
+    print(
+        "標準差：",
+        df["implied_qty"].std()
+    )
+
+    print(
+        "變異係數：",
+        df["implied_qty"].std() /
+        df["implied_qty"].mean()
+    )
+
+
+====================================================================================================
+CELL INDEX：291
+命中關鍵字： ['B_BREAKOUT_EMA', 'B_BREAKOUT', 'filter_comparison_final_check']
+----------------------------------------------------------------------------------------------------
+
+import pandas as pd
+from pathlib import Path
+
+ROOT = Path("/content/drive/MyDrive/MRX")
+
+folder = (
+    ROOT / "outputs/out_of_sample/"
+    "filter_comparison_final_check"
+)
+
+for symbol, entry_date in {
+    "BTCUSDT": "2026-11-20",
+    "ETHUSDT": "2026-11-21"
+}.items():
+
+    print("\n" + "=" * 100)
+    print(symbol)
+    print("=" * 100)
+
+    path = (
+        folder /
+        f"{symbol}_B_BREAKOUT_EMA_equity.csv"
+    )
+
+    df = pd.read_csv(path)
+
+    df["date"] = pd.to_datetime(
+        df["date"], utc=True
+    ).dt.normalize()
+
+    df["balance"] = pd.to_numeric(
+        df["balance"]
+    )
+
+    df["unrealized_pnl"] = pd.to_numeric(
+        df["unrealized_pnl"]
+    )
+
+    df["equity"] = pd.to_numeric(
+        df["equity"]
+    )
+
+    start = pd.Timestamp(entry_date, tz="UTC")
+
+    df = df[
+        (df["date"] >= start) &
+        (df["date"] <= pd.Timestamp(
+            "2026-12-07", tz="UTC"
+        ))
+    ].copy()
+
+    df["balance_change"] = df["balance"].diff()
+
+    df["upnl_change"] = df["unrealized_pnl"].diff()
+
+    df["equity_change"] = df["equity"].diff()
+
+    print("\n【Balance 統計】")
+    print("起始 Balance：", df["balance"].iloc[0])
+    print("最後 Balance：", df["balance"].iloc[-1])
+    print("Balance 變動筆數：",
+          (df["balance_change"].fillna(0) != 0).sum())
+    print("Balance 最大單日變動：",
+          df["balance_change"].abs().max())
+
+    print("\n【每日資金變化】")
+
+    print(
+        df[[
+            "date",
+            "balance",
+            "balance_change",
+            "unrealized_pnl",
+            "upnl_change",
+            "equity",
+            "equity_change"
+        ]].to_string(index=False)
+    )
+
+
+====================================================================================================
+CELL INDEX：293
+命中關鍵字： ['B_BREAKOUT_EMA', 'B_BREAKOUT', 'filter_comparison_final_check']
+----------------------------------------------------------------------------------------------------
+
+import os
+import pandas as pd
+import numpy as np
+
+ROOT = "/content/drive/MyDrive/MRX"
+
+BASE = os.path.join(
+    ROOT,
+    "outputs/out_of_sample/filter_comparison_final_check"
+)
+
+for symbol in ["BTCUSDT", "ETHUSDT"]:
+
+    path = os.path.join(
+        BASE,
+        f"{symbol}_B_BREAKOUT_EMA_trades.csv"
+    )
+
+    df = pd.read_csv(path)
+
+    print("\n" + "=" * 100)
+    print(f"{symbol}｜B 策略獲利來源拆解")
+    print("=" * 100)
+
+    for direction in ["LONG", "SHORT"]:
+
+        x = df[df["direction"] == direction].copy()
+
+        if len(x) == 0:
+            continue
+
+        pnl = x["pnl_usdt"]
+        returns = x["return_pct"]
+
+        gross_profit = pnl[pnl > 0].sum()
+        gross_loss = abs(pnl[pnl < 0].sum())
+
+        print(f"\n【{direction}】")
+        print("交易筆數：", len(x))
+        print("獲利筆數：", (pnl > 0).sum())
+        print("虧損筆數：", (pnl < 0).sum())
+        print("勝率：", round((pnl > 0).mean() * 100, 2), "%")
+        print("總損益：", round(pnl.sum(), 2))
+        print("平均報酬：", round(returns.mean(), 4), "%")
+        print("中位數報酬：", round(returns.median(), 4), "%")
+        print("平均獲利：", round(pnl[pnl > 0].mean(), 2))
+        print("平均虧損：", round(pnl[pnl < 0].mean(), 2))
+        print("Gross Profit：", round(gross_profit, 2))
+        print("Gross Loss：", round(gross_loss, 2))
+        print(
+            "Profit Factor：",
+            round(gross_profit / gross_loss, 4)
+            if gross_loss > 0 else np.inf
+        )
+
+        print("\n最大 5 筆獲利：")
+        print(
+            x.nlargest(5, "pnl_usdt")[
+                ["entry_date", "exit_date",
+                 "return_pct", "pnl_usdt"]
+            ].to_string(index=False)
+        )
+
+        print("\n最差 5 筆交易：")
+        print(
+            x.nsmallest(5, "pnl_usdt")[
+                ["entry_date", "exit_date",
+                 "return_pct", "pnl_usdt"]
+            ].to_string(index=False)
+        )
+
+    print("\n【全部交易】")
+    print("總交易筆數：", len(df))
+    print("總損益：", round(df["pnl_usdt"].sum(), 2))
+
+
+====================================================================================================
+CELL INDEX：294
+命中關鍵字： ['B_BREAKOUT_EMA', 'B_BREAKOUT', 'filter_comparison_final_check']
+----------------------------------------------------------------------------------------------------
+
+import os
+import pandas as pd
+import numpy as np
+
+ROOT = "/content/drive/MyDrive/MRX"
+BASE = os.path.join(
+    ROOT,
+    "outputs/out_of_sample/filter_comparison_final_check"
+)
+
+for symbol in ["BTCUSDT", "ETHUSDT"]:
+
+    path = os.path.join(
+        BASE,
+        f"{symbol}_B_BREAKOUT_EMA_trades.csv"
+    )
+
+    df = pd.read_csv(path)
+
+    print("\n" + "=" * 100)
+    print(symbol, "最佳交易移除壓力測試")
+    print("=" * 100)
+
+    for direction in ["ALL", "LONG", "SHORT"]:
+
+        if direction == "ALL":
+            group = df.copy()
+        else:
+            group = df[df["direction"] == direction].copy()
+
+        group = group.sort_values(
+            "pnl_usdt",
+            ascending=False
+        )
+
+        print(f"\n【{direction}】")
+
+        for n in [0, 1, 2, 3]:
+
+            remaining = group.iloc[n:]
+
+            if len(remaining) == 0:
+                continue
+
+            pnl = remaining["pnl_usdt"]
+
+            gp = pnl[pnl > 0].sum()
+            gl = abs(pnl[pnl < 0].sum())
+
+            pf = gp / gl if gl > 0 else np.inf
+
+            print(
+                f"移除最佳 {n} 筆 | "
+                f"剩餘交易：{len(remaining)} | "
+                f"總損益：{pnl.sum():,.2f} | "
+                f"勝率：{(pnl > 0).mean()*100:.2f}% | "
+                f"PF：{pf:.4f}"
+            )
+
+
+====================================================================================================
+CELL INDEX：295
+命中關鍵字： ['B_BREAKOUT_EMA', 'B_BREAKOUT', 'filter_comparison_final_check']
+----------------------------------------------------------------------------------------------------
+
+import os
+import numpy as np
+import pandas as pd
+
+# ============================================================
+# MRX｜B 策略交易進場環境分類
+# ============================================================
+
+ROOT = "/content/drive/MyDrive/MRX"
+
+TRADE_DIR = os.path.join(
+    ROOT,
+    "outputs/out_of_sample/filter_comparison_final_check"
+)
+
+UM_DIR = os.path.join(
+    ROOT,
+    "data/interim/binance_um"
+)
+
+for symbol in ["BTCUSDT", "ETHUSDT"]:
+
+    print("\n" + "=" * 110)
+    print(symbol, "｜進場市場環境分析")
+    print("=" * 110)
+
+    # --------------------------------------------------------
+    # 1. 讀取交易紀錄
+    # --------------------------------------------------------
+
+    trade_path = os.path.join(
+        TRADE_DIR,
+        f"{symbol}_B_BREAKOUT_EMA_trades.csv"
+    )
+
+    trades = pd.read_csv(trade_path)
+
+    trades["entry_signal_date"] = pd.to_datetime(
+        trades["entry_signal_date"],
+        utc=True
+    ).dt.normalize()
+
+    # --------------------------------------------------------
+    # 2. 讀取 Binance UM 原始日線資料
+    # --------------------------------------------------------
+
+    price_path = os.path.join(
+        UM_DIR,
+        f"{symbol}_1d_um_merged_raw.csv"
+    )
+
+    price = pd.read_csv(price_path)
+
+    # 自動辨識時間欄位
+    time_col = (
+        "open_time_utc"
+        if "open_time_utc" in price.columns
+        else "open_time"
+    )
+
+    price["date"] = pd.to_datetime(
+        price[time_col],
+        utc=True
+    ).dt.normalize()
+
+    price = price.sort_values("date").copy()
+
+    # 避免價格欄位被讀成文字
+    for col in ["open", "high", "low", "close"]:
+        price[col] = pd.to_numeric(
+            price[col],
+            errors="coerce"
+        )
+
+    # --------------------------------------------------------
+    # 3. 計算市場環境指標
+    # --------------------------------------------------------
+
+    # EMA50
+    price["EMA50"] = price["close"].ewm(
+        span=50,
+        adjust=False,
+        min_periods=50
+    ).mean()
+
+    # EMA200
+    price["EMA200"] = price["close"].ewm(
+        span=200,
+        adjust=False,
+        min_periods=200
+    ).mean()
+
+    # 過去 90 日價格報酬
+    price["return_90d"] = (
+        price["close"] / price["close"].shift(90) - 1
+    ) * 100
+
+    # 過去 20 日年化波動率
+    price["volatility_20d"] = (
+        price["close"].pct_change()
+        .rolling(20)
+        .std()
+        * np.sqrt(365)
+        * 100
+    )
+
+    # --------------------------------------------------------
+    # 4. 分類市場環境
+    # --------------------------------------------------------
+
+    price["market_regime"] = np.select(
+        [
+            (
+                (price["close"] > price["EMA200"]) &
+                (price["EMA50"] > price["EMA200"])
+            ),
+
+            (
+                (price["close"] < price["EMA200"]) &
+                (price["EMA50"] < price["EMA200"])
+            )
+        ],
+        [
+            "BULL",
+            "BEAR"
+        ],
+        default="SIDEWAYS_MIXED"
+    )
+
+    # EMA 尚未形成時不應分類
+    invalid = (
+        price["EMA50"].isna() |
+        price["EMA200"].isna()
+    )
+
+    price.loc[
+        invalid,
+        "market_regime"
+    ] = "INSUFFICIENT_DATA"
+
+    # --------------------------------------------------------
+    # 5. 將市場環境對應至每筆交易的進場訊號日
+    # --------------------------------------------------------
+
+    cols = [
+        "date",
+        "close",
+        "EMA50",
+        "EMA200",
+        "return_90d",
+        "volatility_20d",
+        "market_regime"
+    ]
+
+    merged = trades.merge(
+        price[cols],
+        left_on="entry_signal_date",
+        right_on="date",
+        how="left"
+    )
+
+    print("\n【每筆交易及進場環境】")
+
+    show_cols = [
+        "direction",
+        "entry_signal_date",
+        "entry_date",
+        "exit_date",
+        "market_regime",
+        "return_90d",
+        "volatility_20d",
+        "return_pct",
+        "pnl_usdt"
+    ]
+
+    print(
+        merged[show_cols].to_string(index=False)
+    )
+
+    # --------------------------------------------------------
+    # 6. 依市場環境統計
+    # --------------------------------------------------------
+
+    print("\n【依市場環境統計】")
+
+    summary = merged.groupby(
+        "market_regime",
+        dropna=False
+    ).agg(
+        trades=("pnl_usdt", "count"),
+        wins=("pnl_usdt", lambda x: (x > 0).sum()),
+        total_pnl=("pnl_usdt", "sum"),
+        avg_pnl=("pnl_usdt", "mean"),
+        avg_return=("return_pct", "mean"),
+        median_return=("return_pct", "median")
+    ).reset_index()
+
+    summary["win_rate_pct"] = (
+        summary["wins"] /
+        summary["trades"] * 100
+    )
+
+    print(
+        summary.to_string(index=False)
+    )
+
+    # --------------------------------------------------------
+    # 7. 依方向與市場環境統計
+    # --------------------------------------------------------
+
+    print("\n【依方向與市場環境統計】")
+
+    direction_summary = merged.groupby(
+        ["direction", "market_regime"],
+        dropna=False
+    ).agg(
+        trades=("pnl_usdt", "count"),
+        wins=("pnl_usdt", lambda x: (x > 0).sum()),
+        total_pnl=("pnl_usdt", "sum"),
+        avg_return=("return_pct", "mean")
+    ).reset_index()
+
+    direction_summary["win_rate_pct"] = (
+        direction_summary["wins"] /
+        direction_summary["trades"] * 100
+    )
+
+    print(
+        direction_summary.to_string(index=False)
+    )
+
+    # --------------------------------------------------------
+    # 8. 依波動率高低分類
+    # --------------------------------------------------------
+
+    print("\n【依進場波動率分類】")
+
+    valid_vol = merged[
+        merged["volatility_20d"].notna()
+    ].copy()
+
+    if len(valid_vol) >= 4:
+
+        median_vol = valid_vol[
+            "volatility_20d"
+        ].median()
+
+        valid_vol["volatility_group"] = np.where(
+            valid_vol["volatility_20d"] >= median_vol,
+            "HIGH_VOL",
+            "LOW_VOL"
+        )
+
+        vol_summary = valid_vol.groupby(
+            ["direction", "volatility_group"]
+        ).agg(
+            trades=("pnl_usdt", "count"),
+            wins=("pnl_usdt", lambda x: (x > 0).sum()),
+            total_pnl=("pnl_usdt", "sum"),
+            avg_return=("return_pct", "mean"),
+            median_return=("return_pct", "median")
+        ).reset_index()
+
+        vol_summary["win_rate_pct"] = (
+            vol_summary["wins"] /
+            vol_summary["trades"] * 100
+        )
+
+        print(
+            vol_summary.to_string(index=False)
+        )
+
+    else:
+        print("有效波動率樣本不足，暫不分類。")
+
+    print("\n", symbol, "分析完成。")
+
+print("\n" + "=" * 110)
+print("BTCUSDT、ETHUSDT 進場市場環境分析全部完成")
+print("=" * 110)
+
+
+====================================================================================================
+CELL INDEX：296
+命中關鍵字： ['B_BREAKOUT_EMA', 'B_BREAKOUT', 'filter_comparison_final_check', 'DONCHIAN_HIGH20', 'DONCHIAN_LOW20']
+----------------------------------------------------------------------------------------------------
+
+import os
+import numpy as np
+import pandas as pd
+
+ROOT = "/content/drive/MyDrive/MRX"
+
+TRADE_DIR = os.path.join(
+    ROOT,
+    "outputs/out_of_sample/filter_comparison_final_check"
+)
+
+UM_DIR = os.path.join(
+    ROOT,
+    "data/interim/binance_um"
+)
+
+for symbol in ["BTCUSDT", "ETHUSDT"]:
+
+    print("\n" + "=" * 110)
+    print(symbol, "｜趨勢強度與突破幅度分析")
+    print("=" * 110)
+
+    # 1. 讀取交易紀錄
+    trades = pd.read_csv(
+        os.path.join(
+            TRADE_DIR,
+            f"{symbol}_B_BREAKOUT_EMA_trades.csv"
+        )
+    )
+
+    trades["entry_signal_date"] = pd.to_datetime(
+        trades["entry_signal_date"],
+        utc=True
+    ).dt.normalize()
+
+    # 2. 讀取 UM 日線
+    df = pd.read_csv(
+        os.path.join(
+            UM_DIR,
+            f"{symbol}_1d_um_merged_raw.csv"
+        )
+    )
+
+    time_col = (
+        "open_time_utc"
+        if "open_time_utc" in df.columns
+        else "open_time"
+    )
+
+    df["date"] = pd.to_datetime(
+        df[time_col],
+        utc=True
+    ).dt.normalize()
+
+    df = df.sort_values("date").copy()
+
+    for col in ["open", "high", "low", "close"]:
+        df[col] = pd.to_numeric(
+            df[col],
+            errors="coerce"
+        )
+
+    # 3. 趨勢指標
+    df["EMA50"] = df["close"].ewm(
+        span=50,
+        adjust=False,
+        min_periods=50
+    ).mean()
+
+    df["EMA200"] = df["close"].ewm(
+        span=200,
+        adjust=False,
+        min_periods=200
+    ).mean()
+
+    df["ema_spread_pct"] = (
+        df["EMA50"] / df["EMA200"] - 1
+    ) * 100
+
+    df["price_ema200_pct"] = (
+        df["close"] / df["EMA200"] - 1
+    ) * 100
+
+    df["return_90d"] = (
+        df["close"] / df["close"].shift(90) - 1
+    ) * 100
+
+    df["volatility_20d"] = (
+        df["close"].pct_change()
+        .rolling(20)
+        .std()
+        * np.sqrt(365)
+        * 100
+    )
+
+    # 4. Donchian20 突破幅度
+    df["donchian_high20"] = (
+        df["high"].rolling(20).max().shift(1)
+    )
+
+    df["donchian_low20"] = (
+        df["low"].rolling(20).min().shift(1)
+    )
+
+    df["breakout_pct"] = np.where(
+        df["high"] > df["donchian_high20"],
+        (
+            df["high"] /
+            df["donchian_high20"] - 1
+        ) * 100,
+        np.nan
+    )
+
+    df["short_breakout_pct"] = np.where(
+        df["low"] < df["donchian_low20"],
+        (
+            df["donchian_low20"] /
+            df["low"] - 1
+        ) * 100,
+        np.nan
+    )
+
+    # 5. 合併進場資料
+    cols = [
+        "date",
+        "EMA50",
+        "EMA200",
+        "ema_spread_pct",
+        "price_ema200_pct",
+        "return_90d",
+        "volatility_20d",
+        "breakout_pct",
+        "short_breakout_pct"
+    ]
+
+    result = trades.merge(
+        df[cols],
+        left_on="entry_signal_date",
+        right_on="date",
+        how="left"
+    )
+
+    result["direction"] = (
+        result["direction"].str.upper()
+    )
+
+    result["directional_breakout_pct"] = np.where(
+        result["direction"] == "LONG",
+        result["breakout_pct"],
+        result["short_breakout_pct"]
+    )
+
+    # 6. 每筆交易詳細結果
+    show_cols = [
+        "direction",
+        "entry_signal_date",
+        "return_90d",
+        "ema_spread_pct",
+        "price_ema200_pct",
+        "volatility_20d",
+        "directional_breakout_pct",
+        "return_pct",
+        "pnl_usdt"
+    ]
+
+    print("\n【每筆交易的趨勢與突破特徵】")
+
+    print(
+        result[show_cols].to_string(index=False)
+    )
+
+    # 7. 依交易方向統計
+    print("\n【依交易方向統計】")
+
+    summary = result.groupby(
+        "direction"
+    ).agg(
+        trades=("pnl_usdt", "count"),
+        total_pnl=("pnl_usdt", "sum"),
+        avg_return=("return_pct", "mean"),
+        median_return=("return_pct", "median"),
+        avg_90d_return=("return_90d", "mean"),
+        avg_ema_spread=("ema_spread_pct", "mean"),
+        avg_price_ema200=("price_ema200_pct", "mean"),
+        avg_volatility=("volatility_20d", "mean"),
+        avg_breakout=("directional_breakout_pct", "mean")
+    ).reset_index()
+
+    print(summary.to_string(index=False))
+
+    # 8. 獲利與虧損交易比較
+    result["trade_result"] = np.where(
+        result["pnl_usdt"] > 0,
+        "WIN",
+        "LOSS"
+    )
+
+    print("\n【獲利交易與虧損交易比較】")
+
+    comparison = result.groupby(
+        ["direction", "trade_result"]
+    ).agg(
+        trades=("pnl_usdt", "count"),
+        avg_pnl=("pnl_usdt", "mean"),
+        avg_return=("return_pct", "mean"),
+        avg_90d_return=("return_90d", "mean"),
+        avg_ema_spread=("ema_spread_pct", "mean"),
+        avg_price_ema200=("price_ema200_pct", "mean"),
+        avg_volatility=("volatility_20d", "mean"),
+        avg_breakout=("directional_breakout_pct", "mean")
+    ).reset_index()
+
+    print(comparison.to_string(index=False))
+
+print("\nBTCUSDT、ETHUSDT 分析完成。")
+
+
+====================================================================================================
+CELL INDEX：297
+命中關鍵字： ['B_BREAKOUT_EMA', 'B_BREAKOUT', 'filter_comparison_final_check', 'DONCHIAN_HIGH20', 'DONCHIAN_LOW20']
+----------------------------------------------------------------------------------------------------
+
+import os
+import numpy as np
+import pandas as pd
+
+ROOT = "/content/drive/MyDrive/MRX"
+
+TRADE_DIR = os.path.join(
+    ROOT,
+    "outputs/out_of_sample/filter_comparison_final_check"
+)
+
+UM_DIR = os.path.join(
+    ROOT,
+    "data/interim/binance_um"
+)
+
+all_results = []
+
+for symbol in ["BTCUSDT", "ETHUSDT"]:
+
+    print("\n" + "=" * 110)
+    print(f"{symbol}｜突破幅度分組測試")
+    print("=" * 110)
+
+    # --------------------------------------------------
+    # 1. 讀取交易紀錄
+    # --------------------------------------------------
+    trades = pd.read_csv(
+        os.path.join(
+            TRADE_DIR,
+            f"{symbol}_B_BREAKOUT_EMA_trades.csv"
+        )
+    )
+
+    trades["entry_signal_date"] = pd.to_datetime(
+        trades["entry_signal_date"],
+        utc=True
+    ).dt.normalize()
+
+    trades["direction"] = (
+        trades["direction"].str.upper()
+    )
+
+    # --------------------------------------------------
+    # 2. 讀取 UM 日線
+    # --------------------------------------------------
+    df = pd.read_csv(
+        os.path.join(
+            UM_DIR,
+            f"{symbol}_1d_um_merged_raw.csv"
+        )
+    )
+
+    time_col = (
+        "open_time_utc"
+        if "open_time_utc" in df.columns
+        else "open_time"
+    )
+
+    df["date"] = pd.to_datetime(
+        df[time_col],
+        utc=True
+    ).dt.normalize()
+
+    df = df.sort_values("date").copy()
+
+    for col in ["high", "low"]:
+        df[col] = pd.to_numeric(
+            df[col],
+            errors="coerce"
+        )
+
+    # --------------------------------------------------
+    # 3. 計算前 20 日 Donchian 邊界
+    #    不包含當日 K 線
+    # --------------------------------------------------
+    df["donchian_high20"] = (
+        df["high"]
+        .rolling(20)
+        .max()
+        .shift(1)
+    )
+
+    df["donchian_low20"] = (
+        df["low"]
+        .rolling(20)
+        .min()
+        .shift(1)
+    )
+
+    # --------------------------------------------------
+    # 4. 計算多單與空單突破幅度
+    # --------------------------------------------------
+    df["long_breakout_pct"] = np.where(
+        df["high"] > df["donchian_high20"],
+        (
+            df["high"] /
+            df["donchian_high20"] - 1
+        ) * 100,
+        np.nan
+    )
+
+    df["short_breakout_pct"] = np.where(
+        df["low"] < df["donchian_low20"],
+        (
+            df["donchian_low20"] /
+            df["low"] - 1
+        ) * 100,
+        np.nan
+    )
+
+    # --------------------------------------------------
+    # 5. 合併交易紀錄與突破幅度
+    # --------------------------------------------------
+    result = trades.merge(
+        df[
+            [
+                "date",
+                "long_breakout_pct",
+                "short_breakout_pct"
+            ]
+        ],
+        left_on="entry_signal_date",
+        right_on="date",
+        how="left"
+    )
+
+    result["breakout_pct"] = np.where(
+        result["direction"] == "LONG",
+        result["long_breakout_pct"],
+        result["short_breakout_pct"]
+    )
+
+    # --------------------------------------------------
+    # 6. 分組
+    #    小突破：[0, 2)
+    #    中突破：[2, 5)
+    #    大突破：[5, 無上限)
+    # --------------------------------------------------
+    result["breakout_group"] = pd.cut(
+        result["breakout_pct"],
+        bins=[0, 2, 5, np.inf],
+        labels=[
+            "小突破（<2%）",
+            "中突破（2%~5%）",
+            "大突破（>=5%）"
+        ],
+        right=False
+    )
+
+    # --------------------------------------------------
+    # 7. 檢查資料完整性
+    # --------------------------------------------------
+    print("\n【資料檢查】")
+
+    print("原始交易筆數：", len(result))
+    print("成功取得突破幅度：", result["breakout_pct"].notna().sum())
+    print("缺少突破幅度：", result["breakout_pct"].isna().sum())
+    print("成功分組筆數：", result["breakout_group"].notna().sum())
+
+    print("\n【每筆交易的分組結果】")
+
+    print(
+        result[
+            [
+                "direction",
+                "entry_signal_date",
+                "breakout_pct",
+                "breakout_group",
+                "return_pct",
+                "pnl_usdt"
+            ]
+        ].to_string(index=False)
+    )
+
+    # --------------------------------------------------
+    # 8. 依方向及突破幅度分組統計
+    # --------------------------------------------------
+    rows = []
+
+    for direction in ["LONG", "SHORT"]:
+
+        direction_df = result[
+            result["direction"] == direction
+        ]
+
+        for group in [
+            "小突破（<2%）",
+            "中突破（2%~5%）",
+            "大突破（>=5%）"
+        ]:
+
+            subset = direction_df[
+                direction_df["breakout_group"] == group
+            ]
+
+            if len(subset) == 0:
+                continue
+
+            wins = subset[
+                subset["pnl_usdt"] > 0
+            ]
+
+            losses = subset[
+                subset["pnl_usdt"] < 0
+            ]
+
+            gross_profit = wins["pnl_usdt"].sum()
+            gross_loss = abs(losses["pnl_usdt"].sum())
+
+            if gross_loss > 0:
+                profit_factor = gross_profit / gross_loss
+            elif gross_profit > 0:
+                profit_factor = np.inf
+            else:
+                profit_factor = np.nan
+
+            rows.append({
+                "symbol": symbol,
+                "direction": direction,
+                "breakout_group": group,
+                "trades": len(subset),
+                "wins": len(wins),
+                "losses": len(losses),
+                "win_rate_pct": (
+                    len(wins) / len(subset) * 100
+                ),
+                "total_pnl": subset["pnl_usdt"].sum(),
+                "avg_pnl": subset["pnl_usdt"].mean(),
+                "avg_return_pct": subset["return_pct"].mean(),
+                "median_return_pct": subset["return_pct"].median(),
+                "profit_factor": profit_factor,
+                "avg_breakout_pct": subset["breakout_pct"].mean()
+            })
+
+    summary = pd.DataFrame(rows)
+
+    all_results.append(summary)
+
+    print("\n【突破幅度分組績效】")
+
+    if len(summary) > 0:
+        print(
+            summary.to_string(
+                index=False,
+                float_format=lambda x: f"{x:,.4f}"
+            )
+        )
+    else:
+        print("沒有可用的分組資料。")
+
+# --------------------------------------------------
+# 9. BTC、ETH 統一總表
+# --------------------------------------------------
+print("\n" + "=" * 110)
+print("【BTC、ETH 突破幅度分組總表】")
+print("=" * 110)
+
+if all_results:
+    final_summary = pd.concat(
+        all_results,
+        ignore_index=True
+    )
+
+    print(
+        final_summary.to_string(
+            index=False,
+            float_format=lambda x: f"{x:,.4f}"
+        )
+    )
+
+print("\n突破幅度分組測試完成。")
+
+
+====================================================================================================
+CELL INDEX：298
+命中關鍵字： ['B_BREAKOUT_EMA', 'B_BREAKOUT', 'filter_comparison_final_check', 'DONCHIAN_HIGH20', 'DONCHIAN_LOW20']
+----------------------------------------------------------------------------------------------------
+
+import os
+import numpy as np
+import pandas as pd
+
+ROOT = "/content/drive/MyDrive/MRX"
+
+TRADE_DIR = os.path.join(
+    ROOT,
+    "outputs/out_of_sample/filter_comparison_final_check"
+)
+
+UM_DIR = os.path.join(
+    ROOT,
+    "data/interim/binance_um"
+)
+
+all_results = []
+
+for symbol in ["BTCUSDT", "ETHUSDT"]:
+
+    print("\n" + "=" * 110)
+    print(symbol, "｜突破持續性與隔日進場位置分析")
+    print("=" * 110)
+
+    # --------------------------------------------------
+    # 1. 讀取交易紀錄
+    # --------------------------------------------------
+    trades = pd.read_csv(
+        os.path.join(
+            TRADE_DIR,
+            f"{symbol}_B_BREAKOUT_EMA_trades.csv"
+        )
+    )
+
+    trades["entry_signal_date"] = pd.to_datetime(
+        trades["entry_signal_date"],
+        utc=True
+    ).dt.normalize()
+
+    trades["entry_date"] = pd.to_datetime(
+        trades["entry_date"],
+        utc=True
+    ).dt.normalize()
+
+    trades["direction"] = trades["direction"].str.upper()
+
+    # --------------------------------------------------
+    # 2. 讀取 UM 日線
+    # --------------------------------------------------
+    df = pd.read_csv(
+        os.path.join(
+            UM_DIR,
+            f"{symbol}_1d_um_merged_raw.csv"
+        )
+    )
+
+    time_col = (
+        "open_time_utc"
+        if "open_time_utc" in df.columns
+        else "open_time"
+    )
+
+    df["date"] = pd.to_datetime(
+        df[time_col],
+        utc=True
+    ).dt.normalize()
+
+    df = df.sort_values("date").copy()
+
+    for col in ["open", "high", "low", "close"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    # --------------------------------------------------
+    # 3. 前20日 Donchian 邊界
+    # --------------------------------------------------
+    df["donchian_high20"] = (
+        df["high"].rolling(20).max().shift(1)
+    )
+
+    df["donchian_low20"] = (
+        df["low"].rolling(20).min().shift(1)
+    )
+
+    # --------------------------------------------------
+    # 4. 合併訊號日與隔日資料
+    # --------------------------------------------------
+    signal_data = df[
+        [
+            "date",
+            "open",
+            "high",
+            "low",
+            "close",
+            "donchian_high20",
+            "donchian_low20"
+        ]
+    ].copy()
+
+    signal_data = signal_data.rename(columns={
+        "open": "signal_open",
+        "high": "signal_high",
+        "low": "signal_low",
+        "close": "signal_close"
+    })
+
+    next_data = signal_data[
+        ["date", "signal_open"]
+    ].copy()
+
+    next_data = next_data.rename(columns={
+        "date": "entry_date",
+        "signal_open": "next_day_open"
+    })
+
+    result = trades.merge(
+        signal_data,
+        left_on="entry_signal_date",
+        right_on="date",
+        how="left"
+    )
+
+    result = result.merge(
+        next_data,
+        on="entry_date",
+        how="left"
+    )
+
+    # --------------------------------------------------
+    # 5. 計算多空各項突破幅度
+    # --------------------------------------------------
+    is_long = result["direction"] == "LONG"
+
+    result["intraday_breakout_pct"] = np.where(
+        is_long,
+        (
+            result["signal_high"] /
+            result["donchian_high20"] - 1
+        ) * 100,
+        (
+            result["donchian_low20"] /
+            result["signal_low"] - 1
+        ) * 100
+    )
+
+    result["close_breakout_pct"] = np.where(
+        is_long,
+        (
+            result["signal_close"] /
+            result["donchian_high20"] - 1
+        ) * 100,
+        (
+            result["donchian_low20"] /
+            result["signal_close"] - 1
+        ) * 100
+    )
+
+    result["next_open_breakout_pct"] = np.where(
+        is_long,
+        (
+            result["next_day_open"] /
+            result["donchian_high20"] - 1
+        ) * 100,
+        (
+            result["donchian_low20"] /
+            result["next_day_open"] - 1
+        ) * 100
+    )
+
+    # --------------------------------------------------
+    # 6. 計算盤中突破後收盤回收幅度
+    # --------------------------------------------------
+    result["intraday_to_close_retracement_pct"] = (
+        result["intraday_breakout_pct"] -
+        result["close_breakout_pct"]
+    )
+
+    # --------------------------------------------------
+    # 7. 依照收盤突破狀態分類
+    # --------------------------------------------------
+    result["close_breakout_status"] = np.where(
+        result["close_breakout_pct"] > 0,
+        "收盤仍在突破線外",
+        "收盤回到突破線內"
+    )
+
+    # --------------------------------------------------
+    # 8. 顯示每筆交易
+    # --------------------------------------------------
+    show_cols = [
+        "direction",
+        "entry_signal_date",
+        "entry_date",
+        "intraday_breakout_pct",
+        "close_breakout_pct",
+        "next_open_breakout_pct",
+        "intraday_to_close_retracement_pct",
+        "close_breakout_status",
+        "return_pct",
+        "pnl_usdt"
+    ]
+
+    print("\n【每筆交易的突破持續性】")
+
+    print(
+        result[show_cols].to_string(
+            index=False,
+            float_format=lambda x: f"{x:,.4f}"
+        )
+    )
+
+    # --------------------------------------------------
+    # 9. 依方向與收盤狀態統計
+    # --------------------------------------------------
+    summary = result.groupby(
+        ["direction", "close_breakout_status"],
+        dropna=False
+    ).agg(
+        trades=("pnl_usdt", "count"),
+        wins=("pnl_usdt", lambda x: (x > 0).sum()),
+        total_pnl=("pnl_usdt", "sum"),
+        avg_return=("return_pct", "mean"),
+        avg_intraday_breakout=("intraday_breakout_pct", "mean"),
+        avg_close_breakout=("close_breakout_pct", "mean"),
+        avg_next_open_breakout=("next_open_breakout_pct", "mean"),
+        avg_retracement=("intraday_to_close_retracement_pct", "mean")
+    ).reset_index()
+
+    summary["win_rate_pct"] = (
+        summary["wins"] / summary["trades"] * 100
+    )
+
+    print("\n【收盤突破狀態績效比較】")
+
+    print(
+        summary.to_string(
+            index=False,
+            float_format=lambda x: f"{x:,.4f}"
+        )
+    )
+
+    all_results.append(result)
+
+# --------------------------------------------------
+# 10. 合併總表
+# --------------------------------------------------
+print("\n" + "=" * 110)
+print("【BTC、ETH 突破持續性測試完成】")
+print("=" * 110)
+
+final_result = pd.concat(
+    all_results,
+    ignore_index=True
+)
+
+print("總交易筆數：", len(final_result))
+print("缺少收盤突破幅度：", final_result["close_breakout_pct"].isna().sum())
+print("缺少隔日開盤資料：", final_result["next_open_breakout_pct"].isna().sum())
+
+
+====================================================================================================
+CELL INDEX：299
+命中關鍵字： ['B_BREAKOUT_EMA', 'B_BREAKOUT', 'filter_comparison_final_check', 'DONCHIAN_HIGH20', 'DONCHIAN_LOW20']
+----------------------------------------------------------------------------------------------------
+
+import os
+import numpy as np
+import pandas as pd
+
+ROOT = "/content/drive/MyDrive/MRX"
+
+TRADE_DIR = os.path.join(
+    ROOT,
+    "outputs/out_of_sample/filter_comparison_final_check"
+)
+
+UM_DIR = os.path.join(
+    ROOT,
+    "data/interim/binance_um"
+)
+
+SPOT_DIR = os.path.join(
+    ROOT,
+    "data/raw/crypto"
+)
+
+all_results = []
+
+for symbol in ["BTCUSDT", "ETHUSDT"]:
+
+    print("\n" + "=" * 120)
+    print(f"{symbol}｜真正進場價格與突破線距離分析")
+    print("=" * 120)
+
+    # --------------------------------------------------
+    # 1. 讀取原始 B 策略交易紀錄
+    # --------------------------------------------------
+
+    trade_path = os.path.join(
+        TRADE_DIR,
+        f"{symbol}_B_BREAKOUT_EMA_trades.csv"
+    )
+
+    trades = pd.read_csv(trade_path)
+
+    trades["entry_signal_date"] = pd.to_datetime(
+        trades["entry_signal_date"],
+        utc=True
+    ).dt.normalize()
+
+    trades["entry_date"] = pd.to_datetime(
+        trades["entry_date"],
+        utc=True
+    ).dt.normalize()
+
+    trades["direction"] = trades["direction"].str.upper()
+
+    # --------------------------------------------------
+    # 2. 讀取 Binance UM 原始資料
+    # --------------------------------------------------
+
+    um_path = os.path.join(
+        UM_DIR,
+        f"{symbol}_1d_um_merged_raw.csv"
+    )
+
+    um = pd.read_csv(um_path)
+
+    um_time_col = (
+        "open_time_utc"
+        if "open_time_utc" in um.columns
+        else "open_time"
+    )
+
+    um["date"] = pd.to_datetime(
+        um[um_time_col],
+        utc=True
+    ).dt.normalize()
+
+    um = um.sort_values("date").copy()
+
+    for col in ["open", "high", "low", "close"]:
+        um[col] = pd.to_numeric(
+            um[col],
+            errors="coerce"
+        )
+
+    # Donchian 排除當日 K 棒
+    um["donchian_high20"] = (
+        um["high"].rolling(20).max().shift(1)
+    )
+
+    um["donchian_low20"] = (
+        um["low"].rolling(20).min().shift(1)
+    )
+
+    um_signal = um[
+        [
+            "date",
+            "open",
+            "high",
+            "low",
+            "close",
+            "donchian_high20",
+            "donchian_low20"
+        ]
+    ].copy()
+
+    um_signal = um_signal.rename(
+        columns={
+            "open": "um_signal_open",
+            "high": "um_signal_high",
+            "low": "um_signal_low",
+            "close": "um_signal_close"
+        }
+    )
+
+    # UM 隔日進場資料
+    um_next = um_signal[
+        ["date", "um_signal_open"]
+    ].copy()
+
+    um_next = um_next.rename(
+        columns={
+            "date": "entry_date",
+            "um_signal_open": "um_next_open"
+        }
+    )
+
+    # --------------------------------------------------
+    # 3. 讀取現貨資料，核對舊版成交價格
+    # --------------------------------------------------
+
+    spot_path = os.path.join(
+        SPOT_DIR,
+        f"{symbol}_1d.csv"
+    )
+
+    spot = pd.read_csv(spot_path)
+
+    spot_time_col = (
+        "open_time_utc"
+        if "open_time_utc" in spot.columns
+        else "open_time"
+    )
+
+    spot["date"] = pd.to_datetime(
+        spot[spot_time_col],
+        utc=True
+    ).dt.normalize()
+
+    spot = spot.sort_values("date").copy()
+
+    spot["open"] = pd.to_numeric(
+        spot["open"],
+        errors="coerce"
+    )
+
+    spot_next = spot[
+        ["date", "open"]
+    ].copy()
+
+    spot_next = spot_next.rename(
+        columns={
+            "date": "entry_date",
+            "open": "spot_next_open"
+        }
+    )
+
+    # --------------------------------------------------
+    # 4. 合併訊號日、UM 隔日開盤、Spot 隔日開盤
+    # --------------------------------------------------
+
+    result = trades.merge(
+        um_signal,
+        left_on="entry_signal_date",
+        right_on="date",
+        how="left"
+    )
+
+    result = result.merge(
+        um_next,
+        on="entry_date",
+        how="left"
+    )
+
+    result = result.merge(
+        spot_next,
+        on="entry_date",
+        how="left"
+    )
+
+    # --------------------------------------------------
+    # 5. 計算真正進場價格距離突破線的幅度
+    # --------------------------------------------------
+
+    is_long = result["direction"] == "LONG"
+
+    result["intraday_breakout_pct"] = np.where(
+        is_long,
+        (
+            result["um_signal_high"]
+            / result["donchian_high20"] - 1
+        ) * 100,
+        (
+            result["donchian_low20"]
+            / result["um_signal_low"] - 1
+        ) * 100
+    )
+
+    result["close_breakout_pct"] = np.where(
+        is_long,
+        (
+            result["um_signal_close"]
+            / result["donchian_high20"] - 1
+        ) * 100,
+        (
+            result["donchian_low20"]
+            / result["um_signal_close"] - 1
+        ) * 100
+    )
+
+    result["um_entry_distance_pct"] = np.where(
+        is_long,
+        (
+            result["um_next_open"]
+            / result["donchian_high20"] - 1
+        ) * 100,
+        (
+            result["donchian_low20"]
+            / result["um_next_open"] - 1
+        ) * 100
+    )
+
+    # 隔日開盤相對訊號日收盤的變化
+    result["um_gap_pct"] = (
+        result["um_next_open"]
+        / result["um_signal_close"] - 1
+    ) * 100
+
+    # 舊版現貨成交價與新版 UM 假設成交價的差異
+    result["spot_vs_um_entry_pct"] = (
+        result["spot_next_open"]
+        / result["um_next_open"] - 1
+    ) * 100
+
+    # --------------------------------------------------
+    # 6. 逐筆列出結果
+    # --------------------------------------------------
+
+    show_cols = [
+        "direction",
+        "entry_signal_date",
+        "entry_date",
+        "donchian_high20",
+        "donchian_low20",
+        "um_signal_close",
+        "um_next_open",
+        "spot_next_open",
+        "intraday_breakout_pct",
+        "close_breakout_pct",
+        "um_entry_distance_pct",
+        "um_gap_pct",
+        "spot_vs_um_entry_pct",
+        "return_pct",
+        "pnl_usdt"
+    ]
+
+    print("\n【每筆交易：真正進場位置】")
+
+    print(
+        result[show_cols].to_string(
+            index=False,
+            float_format=lambda x: f"{x:,.4f}"
+        )
+    )
+
+    # --------------------------------------------------
+    # 7. 依進場距離分組
+    # --------------------------------------------------
+
+    bins = [-np.inf, 0, 1, 2, 5, np.inf]
+
+    labels = [
+        "突破線內或未突破",
+        "0%至1%",
+        "1%至2%",
+        "2%至5%",
+        "5%以上"
+    ]
+
+    result["entry_distance_group"] = pd.cut(
+        result["um_entry_distance_pct"],
+        bins=bins,
+        labels=labels,
+        right=False
+    )
+
+    summary = result.groupby(
+        ["direction", "entry_distance_group"],
+        observed=False
+    ).agg(
+        trades=("pnl_usdt", "count"),
+        wins=("pnl_usdt", lambda x: (x > 0).sum()),
+        total_pnl=("pnl_usdt", "sum"),
+        avg_return=("return_pct", "mean"),
+        avg_entry_distance=("um_entry_distance_pct", "mean"),
+        avg_gap=("um_gap_pct", "mean")
+    ).reset_index()
+
+    summary["win_rate_pct"] = (
+        summary["wins"] / summary["trades"] * 100
+    )
+
+    print("\n【UM 真正進場距離分組績效】")
+
+    print(
+        summary[
+            summary["trades"] > 0
+        ].to_string(
+            index=False,
+            float_format=lambda x: f"{x:,.4f}"
+        )
+    )
+
+    # --------------------------------------------------
+    # 8. 執行價格差異檢查
+    # --------------------------------------------------
+
+    print("\n【UM 與 Spot 隔日開盤價差異】")
+
+    print(
+        "UM 開盤缺失：",
+        result["um_next_open"].isna().sum()
+    )
+
+    print(
+        "Spot 開盤缺失：",
+        result["spot_next_open"].isna().sum()
+    )
+
+    print(
+        "UM 進場距離缺失：",
+        result["um_entry_distance_pct"].isna().sum()
+    )
+
+    print(
+        "UM 與 Spot 開盤價差異平均：",
+        round(
+            result["spot_vs_um_entry_pct"].mean(),
+            6
+        ),
+        "%"
+    )
+
+    print(
+        "UM 與 Spot 開盤價差異最大絕對值：",
+        round(
+            result["spot_vs_um_entry_pct"].abs().max(),
+            6
+        ),
+        "%"
+    )
+
+    all_results.append(result)
+
+# ------------------------------------------------------
+# 9. 全部交易資料完整性檢查
+# ------------------------------------------------------
+
+final_result = pd.concat(
+    all_results,
+    ignore_index=True
+)
+
+print("\n" + "=" * 120)
+print("【全部交易分析完成】")
+print("=" * 120)
+
+print("總交易筆數：", len(final_result))
+print(
+    "UM 進場價格缺失：",
+    final_result["um_next_open"].isna().sum()
+)
+print(
+    "突破線距離缺失：",
+    final_result["um_entry_distance_pct"].isna().sum()
+)
+print(
+    "Spot 進場價格缺失：",
+    final_result["spot_next_open"].isna().sum()
+)
+
+
+====================================================================================================
+CELL INDEX：300
+命中關鍵字： ['B_BREAKOUT_EMA', 'B_BREAKOUT']
+----------------------------------------------------------------------------------------------------
+
+import os
+
+ROOT = "/content/drive/MyDrive/MRX"
+
+print("=" * 90)
+print("MRX 交易紀錄檔案搜尋")
+print("=" * 90)
+
+targets = [
+    "BTCUSDT_B_BREAKOUT_EMA_trades.csv",
+    "ETHUSDT_B_BREAKOUT_EMA_trades.csv"
+]
+
+for target in targets:
+    print(f"\n搜尋：{target}")
+    found = []
+
+    for current_root, dirs, files in os.walk(ROOT):
+        if target in files:
+            found.append(os.path.join(current_root, target))
+
+    if found:
+        for path in found:
+            print("找到：", path)
+    else:
+        print("找不到此檔案")
+
+print("\n" + "=" * 90)
+print("搜尋完成")
+print("=" * 90)
+
+
+====================================================================================================
+CELL INDEX：306
+命中關鍵字： ['B_BREAKOUT_EMA', 'B_BREAKOUT', 'filter_comparison_final_check', 'DONCHIAN_HIGH20', 'DONCHIAN_LOW20']
+----------------------------------------------------------------------------------------------------
+
+import os
+import numpy as np
+import pandas as pd
+
+ROOT = "/content/drive/MyDrive/MRX"
+
+TRADE_DIR = os.path.join(
+    ROOT,
+    "outputs/out_of_sample/filter_comparison_final_check"
+)
+
+UM_DIR = os.path.join(
+    ROOT,
+    "data/interim/binance_um"
+)
+
+SPOT_DIR = os.path.join(
+    ROOT,
+    "data/raw/crypto"
+)
+
+all_results = []
+
+for symbol in ["BTCUSDT", "ETHUSDT"]:
+
+    print("\n" + "=" * 120)
+    print(f"{symbol}｜真正進場價格與突破線距離分析")
+    print("=" * 120)
+
+    # --------------------------------------------------
+    # 1. 讀取原始 B 策略交易紀錄
+    # --------------------------------------------------
+
+    trade_path = os.path.join(
+        TRADE_DIR,
+        f"{symbol}_B_BREAKOUT_EMA_trades.csv"
+    )
+
+    trades = pd.read_csv(trade_path)
+
+    trades["entry_signal_date"] = pd.to_datetime(
+        trades["entry_signal_date"],
+        utc=True
+    ).dt.normalize()
+
+    trades["entry_date"] = pd.to_datetime(
+        trades["entry_date"],
+        utc=True
+    ).dt.normalize()
+
+    trades["direction"] = trades["direction"].str.upper()
+
+    # --------------------------------------------------
+    # 2. 讀取 Binance UM 原始資料
+    # --------------------------------------------------
+
+    um_path = os.path.join(
+        UM_DIR,
+        f"{symbol}_1d_um_merged_raw.csv"
+    )
+
+    um = pd.read_csv(um_path)
+
+    um_time_col = (
+        "open_time_utc"
+        if "open_time_utc" in um.columns
+        else "open_time"
+    )
+
+    um["date"] = pd.to_datetime(
+        um[um_time_col],
+        utc=True
+    ).dt.normalize()
+
+    um = um.sort_values("date").copy()
+
+    for col in ["open", "high", "low", "close"]:
+        um[col] = pd.to_numeric(
+            um[col],
+            errors="coerce"
+        )
+
+    # Donchian 排除當日 K 棒
+    um["donchian_high20"] = (
+        um["high"].rolling(20).max().shift(1)
+    )
+
+    um["donchian_low20"] = (
+        um["low"].rolling(20).min().shift(1)
+    )
+
+    um_signal = um[
+        [
+            "date",
+            "open",
+            "high",
+            "low",
+            "close",
+            "donchian_high20",
+            "donchian_low20"
+        ]
+    ].copy()
+
+    um_signal = um_signal.rename(
+        columns={
+            "open": "um_signal_open",
+            "high": "um_signal_high",
+            "low": "um_signal_low",
+            "close": "um_signal_close"
+        }
+    )
+
+    # UM 隔日進場資料
+    um_next = um_signal[
+        ["date", "um_signal_open"]
+    ].copy()
+
+    um_next = um_next.rename(
+        columns={
+            "date": "entry_date",
+            "um_signal_open": "um_next_open"
+        }
+    )
+
+    # --------------------------------------------------
+    # 3. 讀取現貨資料，核對舊版成交價格
+    # --------------------------------------------------
+
+    spot_path = os.path.join(
+        SPOT_DIR,
+        f"{symbol}_1d.csv"
+    )
+
+    spot = pd.read_csv(spot_path)
+
+    spot_time_col = (
+        "open_time_utc"
+        if "open_time_utc" in spot.columns
+        else "open_time"
+    )
+
+    spot["date"] = pd.to_datetime(
+        spot[spot_time_col],
+        utc=True
+    ).dt.normalize()
+
+    spot = spot.sort_values("date").copy()
+
+    spot["open"] = pd.to_numeric(
+        spot["open"],
+        errors="coerce"
+    )
+
+    spot_next = spot[
+        ["date", "open"]
+    ].copy()
+
+    spot_next = spot_next.rename(
+        columns={
+            "date": "entry_date",
+            "open": "spot_next_open"
+        }
+    )
+
+    # --------------------------------------------------
+    # 4. 合併訊號日、UM 隔日開盤、Spot 隔日開盤
+    # --------------------------------------------------
+
+    result = trades.merge(
+        um_signal,
+        left_on="entry_signal_date",
+        right_on="date",
+        how="left"
+    )
+
+    result = result.merge(
+        um_next,
+        on="entry_date",
+        how="left"
+    )
+
+    result = result.merge(
+        spot_next,
+        on="entry_date",
+        how="left"
+    )
+
+    # --------------------------------------------------
+    # 5. 計算真正進場價格距離突破線的幅度
+    # --------------------------------------------------
+
+    is_long = result["direction"] == "LONG"
+
+    result["intraday_breakout_pct"] = np.where(
+        is_long,
+        (
+            result["um_signal_high"]
+            / result["donchian_high20"] - 1
+        ) * 100,
+        (
+            result["donchian_low20"]
+            / result["um_signal_low"] - 1
+        ) * 100
+    )
+
+    result["close_breakout_pct"] = np.where(
+        is_long,
+        (
+            result["um_signal_close"]
+            / result["donchian_high20"] - 1
+        ) * 100,
+        (
+            result["donchian_low20"]
+            / result["um_signal_close"] - 1
+        ) * 100
+    )
+
+    result["um_entry_distance_pct"] = np.where(
+        is_long,
+        (
+            result["um_next_open"]
+            / result["donchian_high20"] - 1
+        ) * 100,
+        (
+            result["donchian_low20"]
+            / result["um_next_open"] - 1
+        ) * 100
+    )
+
+    # 隔日開盤相對訊號日收盤的變化
+    result["um_gap_pct"] = (
+        result["um_next_open"]
+        / result["um_signal_close"] - 1
+    ) * 100
+
+    # 舊版現貨成交價與新版 UM 假設成交價的差異
+    result["spot_vs_um_entry_pct"] = (
+        result["spot_next_open"]
+        / result["um_next_open"] - 1
+    ) * 100
+
+    # --------------------------------------------------
+    # 6. 逐筆列出結果
+    # --------------------------------------------------
+
+    show_cols = [
+        "direction",
+        "entry_signal_date",
+        "entry_date",
+        "donchian_high20",
+        "donchian_low20",
+        "um_signal_close",
+        "um_next_open",
+        "spot_next_open",
+        "intraday_breakout_pct",
+        "close_breakout_pct",
+        "um_entry_distance_pct",
+        "um_gap_pct",
+        "spot_vs_um_entry_pct",
+        "return_pct",
+        "pnl_usdt"
+    ]
+
+    print("\n【每筆交易：真正進場位置】")
+
+    print(
+        result[show_cols].to_string(
+            index=False,
+            float_format=lambda x: f"{x:,.4f}"
+        )
+    )
+
+    # --------------------------------------------------
+    # 7. 依進場距離分組
+    # --------------------------------------------------
+
+    bins = [-np.inf, 0, 1, 2, 5, np.inf]
+
+    labels = [
+        "突破線內或未突破",
+        "0%至1%",
+        "1%至2%",
+        "2%至5%",
+        "5%以上"
+    ]
+
+    result["entry_distance_group"] = pd.cut(
+        result["um_entry_distance_pct"],
+        bins=bins,
+        labels=labels,
+        right=False
+    )
+
+    summary = result.groupby(
+        ["direction", "entry_distance_group"],
+        observed=False
+    ).agg(
+        trades=("pnl_usdt", "count"),
+        wins=("pnl_usdt", lambda x: (x > 0).sum()),
+        total_pnl=("pnl_usdt", "sum"),
+        avg_return=("return_pct", "mean"),
+        avg_entry_distance=("um_entry_distance_pct", "mean"),
+        avg_gap=("um_gap_pct", "mean")
+    ).reset_index()
+
+    summary["win_rate_pct"] = (
+        summary["wins"] / summary["trades"] * 100
+    )
+
+    print("\n【UM 真正進場距離分組績效】")
+
+    print(
+        summary[
+            summary["trades"] > 0
+        ].to_string(
+            index=False,
+            float_format=lambda x: f"{x:,.4f}"
+        )
+    )
+
+    # --------------------------------------------------
+    # 8. 執行價格差異檢查
+    # --------------------------------------------------
+
+    print("\n【UM 與 Spot 隔日開盤價差異】")
+
+    print(
+        "UM 開盤缺失：",
+        result["um_next_open"].isna().sum()
+    )
+
+    print(
+        "Spot 開盤缺失：",
+        result["spot_next_open"].isna().sum()
+    )
+
+    print(
+        "UM 進場距離缺失：",
+        result["um_entry_distance_pct"].isna().sum()
+    )
+
+    print(
+        "UM 與 Spot 開盤價差異平均：",
+        round(
+            result["spot_vs_um_entry_pct"].mean(),
+            6
+        ),
+        "%"
+    )
+
+    print(
+        "UM 與 Spot 開盤價差異最大絕對值：",
+        round(
+            result["spot_vs_um_entry_pct"].abs().max(),
+            6
+        ),
+        "%"
+    )
+
+    all_results.append(result)
+
+# ------------------------------------------------------
+# 9. 全部交易資料完整性檢查
+# ------------------------------------------------------
+
+final_result = pd.concat(
+    all_results,
+    ignore_index=True
+)
+
+print("\n" + "=" * 120)
+print("【全部交易分析完成】")
+print("=" * 120)
+
+print("總交易筆數：", len(final_result))
+print(
+    "UM 進場價格缺失：",
+    final_result["um_next_open"].isna().sum()
+)
+print(
+    "突破線距離缺失：",
+    final_result["um_entry_distance_pct"].isna().sum()
+)
+print(
+    "Spot 進場價格缺失：",
+    final_result["spot_next_open"].isna().sum()
+)
+
+
+====================================================================================================
+CELL INDEX：307
+命中關鍵字： ['DONCHIAN_HIGH20', 'DONCHIAN_LOW20', 'DONCHIAN_HIGH10', 'DONCHIAN_LOW10', 'to_csv(']
+----------------------------------------------------------------------------------------------------
+
+import os
+import numpy as np
+import pandas as pd
+
+# ============================================================
+# MRX B 策略：Binance UM 統一成交價格回測 v1
+# 訊號：Binance UM
+# 進場：隔日 Binance UM Open
+# 出場：隔日 Binance UM Open
+# ============================================================
+
+ROOT = "/content/drive/MyDrive/MRX"
+
+DATA_DIR = os.path.join(
+    ROOT, "data/interim/binance_um"
+)
+
+OUTPUT_DIR = os.path.join(
+    ROOT, "outputs/um_execution_backtest_v1"
+)
+
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+SYMBOLS = ["BTCUSDT", "ETHUSDT"]
+
+STARTING_CAPITAL = 100000.0
+
+# 1.0 = 每次進場使用當時資金的 100% 作為名目部位
+POSITION_ALLOCATION = 1.0
+
+
+# ============================================================
+# 一、讀取及整理 UM 原始資料
+# ============================================================
+
+def parse_open_time(series):
+
+    numeric = pd.to_numeric(series, errors="coerce")
+
+    if numeric.notna().all():
+        return pd.to_datetime(
+            numeric,
+            unit="ms",
+            utc=True
+        )
+
+    return pd.to_datetime(
+        series,
+        utc=True,
+        errors="coerce"
+    )
+
+
+def load_um_data(symbol):
+
+    path = os.path.join(
+        DATA_DIR,
+        f"{symbol}_1d_um_merged_raw.csv"
+    )
+
+    if not os.path.exists(path):
+        raise FileNotFoundError(
+            f"找不到 UM 原始資料：{path}"
+        )
+
+    df = pd.read_csv(path)
+
+    required = [
+        "open_time",
+        "open",
+        "high",
+        "low",
+        "close"
+    ]
+
+    missing = [
+        col for col in required
+        if col not in df.columns
+    ]
+
+    if missing:
+        raise ValueError(
+            f"{symbol} 缺少必要欄位：{missing}"
+        )
+
+    df["open_time"] = parse_open_time(
+        df["open_time"]
+    )
+
+    for col in ["open", "high", "low", "close"]:
+        df[col] = pd.to_numeric(
+            df[col],
+            errors="coerce"
+        )
+
+    df = df.dropna(
+        subset=[
+            "open_time",
+            "open",
+            "high",
+            "low",
+            "close"
+        ]
+    )
+
+    df = df.sort_values(
+        "open_time"
+    ).drop_duplicates(
+        "open_time",
+        keep="last"
+    ).reset_index(drop=True)
+
+    # EMA
+    df["EMA50"] = df["close"].ewm(
+        span=50,
+        adjust=False,
+        min_periods=50
+    ).mean()
+
+    df["EMA200"] = df["close"].ewm(
+        span=200,
+        adjust=False,
+        min_periods=200
+    ).mean()
+
+    # Donchian：排除當日 K 棒
+    df["DONCHIAN_HIGH20"] = (
+        df["high"]
+        .rolling(20)
+        .max()
+        .shift(1)
+    )
+
+    df["DONCHIAN_LOW20"] = (
+        df["low"]
+        .rolling(20)
+        .min()
+        .shift(1)
+    )
+
+    df["DONCHIAN_HIGH10"] = (
+        df["high"]
+        .rolling(10)
+        .max()
+        .shift(1)
+    )
+
+    df["DONCHIAN_LOW10"] = (
+        df["low"]
+        .rolling(10)
+        .min()
+        .shift(1)
+    )
+
+    return df
+
+
+# ============================================================
+# 二、回測引擎
+# ============================================================
+
+def run_backtest(df, symbol):
+
+    balance = STARTING_CAPITAL
+
+    position = None
+    pending = None
+
+    trades = []
+    equity_records = []
+
+    for i in range(len(df)):
+
+        row = df.iloc[i]
+
+        current_date = row["open_time"]
+
+        current_open = float(row["open"])
+        current_close = float(row["close"])
+
+        # ----------------------------------------------------
+        # A. 先處理前一天產生、今天開盤成交的委託
+        # ----------------------------------------------------
+
+        if pending is not None:
+
+            if pending["action"] == "ENTRY":
+
+                direction = pending["direction"]
+
+                entry_price = current_open
+
+                position_value = (
+                    balance * POSITION_ALLOCATION
+                )
+
+                quantity = (
+                    position_value / entry_price
+                )
+
+                position = {
+                    "direction": direction,
+                    "entry_signal_date": pending[
+                        "signal_date"
+                    ],
+                    "entry_date": current_date,
+                    "entry_price": entry_price,
+                    "quantity": quantity,
+                    "capital_at_entry": balance,
+                    "position_value": position_value
+                }
+
+            elif pending["action"] == "EXIT":
+
+                if position is None:
+                    raise RuntimeError(
+                        f"{symbol} 出場委託時沒有持倉"
+                    )
+
+                exit_price = current_open
+
+                direction_sign = (
+                    1 if position["direction"] == "LONG"
+                    else -1
+                )
+
+                pnl = (
+                    position["quantity"]
+                    * (exit_price - position["entry_price"])
+                    * direction_sign
+                )
+
+                return_pct = (
+                    direction_sign
+                    * (exit_price - position["entry_price"])
+                    / position["entry_price"]
+                    * 100
+                )
+
+                balance_before_exit = balance
+
+                balance += pnl
+
+                trades.append({
+
+                    "symbol": symbol,
+
+                    "direction": position["direction"],
+
+                    "entry_signal_date":
+                        position["entry_signal_date"],
+
+                    "entry_date":
+                        position["entry_date"],
+
+                    "entry_price":
+                        position["entry_price"],
+
+                    "exit_signal_date":
+                        pending["signal_date"],
+
+                    "exit_date":
+                        current_date,
+
+                    "exit_price":
+                        exit_price,
+
+                    "quantity":
+                        position["quantity"],
+
+                    "capital_at_entry":
+                        position["capital_at_entry"],
+
+                    "position_value":
+                        position["position_value"],
+
+                    "return_pct":
+                        return_pct,
+
+                    "pnl_usdt":
+                        pnl,
+
+                    "balance_before_exit":
+                        balance_before_exit,
+
+                    "balance_after_exit":
+                        balance,
+
+                    "holding_days":
+                        (
+                            current_date
+                            - position["entry_date"]
+                        ).days
+                })
+
+                position = None
+
+            pending = None
+
+        # ----------------------------------------------------
+        # B. 使用今天完整 K 棒，決定下一天的訊號
+        # ----------------------------------------------------
+
+        required_values = [
+            row["DONCHIAN_HIGH20"],
+            row["DONCHIAN_LOW20"],
+            row["DONCHIAN_HIGH10"],
+            row["DONCHIAN_LOW10"],
+            row["EMA50"],
+            row["EMA200"]
+        ]
+
+        indicators_ready = all(
+            pd.notna(x) for x in required_values
+        )
+
+        if indicators_ready:
+
+            if position is not None:
+
+                # LONG 出場
+                if (
+                    position["direction"] == "LONG"
+                    and row["low"] < row["DONCHIAN_LOW10"]
+                ):
+
+                    pending = {
+                        "action": "EXIT",
+                        "signal_date": current_date
+                    }
+
+                # SHORT 出場
+                elif (
+                    position["direction"] == "SHORT"
+                    and row["high"] > row["DONCHIAN_HIGH10"]
+                ):
+
+                    pending = {
+                        "action": "EXIT",
+                        "signal_date": current_date
+                    }
+
+            else:
+
+                # LONG 進場
+                if (
+                    row["high"] > row["DONCHIAN_HIGH20"]
+                    and row["EMA50"] > row["EMA200"]
+                ):
+
+                    pending = {
+                        "action": "ENTRY",
+                        "direction": "LONG",
+                        "signal_date": current_date
+                    }
+
+                # SHORT 進場
+                elif (
+                    row["low"] < row["DONCHIAN_LOW20"]
+                    and row["EMA50"] < row["EMA200"]
+                ):
+
+                    pending = {
+                        "action": "ENTRY",
+                        "direction": "SHORT",
+                        "signal_date": current_date
+                    }
+
+        # ----------------------------------------------------
+        # C. 計算每日資金及未實現損益
+        # ----------------------------------------------------
+
+        unrealized_pnl = 0.0
+        current_direction = "FLAT"
+
+        if position is not None:
+
+            direction_sign = (
+                1 if position["direction"] == "LONG"
+                else -1
+            )
+
+            unrealized_pnl = (
+                position["quantity"]
+                * (
+                    current_close
+                    - position["entry_price"]
+                )
+                * direction_sign
+            )
+
+            current_direction = position["direction"]
+
+        equity = balance + unrealized_pnl
+
+        equity_records.append({
+
+            "date": current_date,
+
+            "close": current_close,
+
+            "balance": balance,
+
+            "unrealized_pnl": unrealized_pnl,
+
+            "equity": equity,
+
+            "position": current_direction
+
+        })
+
+    # ========================================================
+    # 三、最後一天尚未成交的委託及未平倉部位
+    # ========================================================
+
+    open_position = None
+
+    if position is not None:
+
+        last_close = float(df.iloc[-1]["close"])
+
+        direction_sign = (
+            1 if position["direction"] == "LONG"
+            else -1
+        )
+
+        unrealized_pnl = (
+            position["quantity"]
+            * (
+                last_close - position["entry_price"]
+            )
+            * direction_sign
+        )
+
+        open_position = {
+
+            "symbol": symbol,
+
+            "direction": position["direction"],
+
+            "entry_signal_date":
+                position["entry_signal_date"],
+
+            "entry_date":
+                position["entry_date"],
+
+            "entry_price":
+                position["entry_price"],
+
+            "quantity":
+                position["quantity"],
+
+            "capital_at_entry":
+                position["capital_at_entry"],
+
+            "last_date":
+                df.iloc[-1]["open_time"],
+
+            "last_close":
+                last_close,
+
+            "unrealized_pnl":
+                unrealized_pnl,
+
+            "equity":
+                balance + unrealized_pnl
+        }
+
+    # 最後一天收盤後產生、尚未到隔日開盤成交的訊號
+    unfilled_pending = None
+
+    if pending is not None:
+
+        unfilled_pending = {
+            "symbol": symbol,
+            "action": pending["action"],
+            "direction": pending.get("direction"),
+            "signal_date": pending["signal_date"],
+            "status": "尚未成交，等待下一根日 K 開盤"
+        }
+
+    trades_df = pd.DataFrame(trades)
+
+    equity_df = pd.DataFrame(equity_records)
+
+    return (
+        trades_df,
+        equity_df,
+        open_position,
+        unfilled_pending,
+        balance
+    )
+
+
+# ============================================================
+# 四、執行 BTC、ETH
+# ============================================================
+
+all_summaries = []
+
+for symbol in SYMBOLS:
+
+    print("\n" + "=" * 90)
+    print(f"{symbol}｜UM 統一成交價格回測")
+    print("=" * 90)
+
+    df = load_um_data(symbol)
+
+    print("資料筆數：", len(df))
+    print("資料起始：", df["open_time"].min())
+    print("資料結束：", df["open_time"].max())
+
+    (
+        trades_df,
+        equity_df,
+        open_position,
+        unfilled_pending,
+        final_balance
+    ) = run_backtest(df, symbol)
+
+    # --------------------------------------------------------
+    # 儲存結果
+    # --------------------------------------------------------
+
+    trade_path = os.path.join(
+        OUTPUT_DIR,
+        f"{symbol}_B_UM_trades.csv"
+    )
+
+    equity_path = os.path.join(
+        OUTPUT_DIR,
+        f"{symbol}_B_UM_equity.csv"
+    )
+
+    trades_df.to_csv(
+        trade_path,
+        index=False
+    )
+
+    equity_df.to_csv(
+        equity_path,
+        index=False
+    )
+
+    # --------------------------------------------------------
+    # 交易績效統計
+    # --------------------------------------------------------
+
+    if len(trades_df) > 0:
+
+        wins = trades_df[
+            trades_df["pnl_usdt"] > 0
+        ]
+
+        losses = trades_df[
+            trades_df["pnl_usdt"] < 0
+        ]
+
+        gross_profit = wins["pnl_usdt"].sum()
+
+        gross_loss = abs(
+            losses["pnl_usdt"].sum()
+        )
+
+        profit_factor = (
+            gross_profit / gross_loss
+            if gross_loss > 0
+            else np.inf
+        )
+
+        win_rate = (
+            len(wins) / len(trades_df) * 100
+        )
+
+        avg_return = trades_df[
+            "return_pct"
+        ].mean()
+
+        total_realized_pnl = trades_df[
+            "pnl_usdt"
+        ].sum()
+
+    else:
+
+        gross_profit = 0.0
+        gross_loss = 0.0
+        profit_factor = np.nan
+        win_rate = 0.0
+        avg_return = 0.0
+        total_realized_pnl = 0.0
+
+    final_equity = float(
+        equity_df.iloc[-1]["equity"]
+    )
+
+    # 最大回撤：以每日權益計算
+    equity_df["running_peak"] = (
+        equity_df["equity"].cummax()
+    )
+
+    equity_df["drawdown_pct"] = (
+        equity_df["equity"]
+        / equity_df["running_peak"]
+        - 1
+    ) * 100
+
+    max_drawdown = equity_df[
+        "drawdown_pct"
+    ].min()
+
+    equity_df.to_csv(
+        equity_path,
+        index=False
+    )
+
+    summary = {
+
+        "symbol": symbol,
+
+        "data_rows": len(df),
+
+        "completed_trades": len(trades_df),
+
+        "wins": (
+            len(trades_df[trades_df["pnl_usdt"] > 0])
+        ),
+
+        "losses": (
+            len(trades_df[trades_df["pnl_usdt"] < 0])
+        ),
+
+        "win_rate_pct": win_rate,
+
+        "gross_profit": gross_profit,
+
+        "gross_loss": gross_loss,
+
+        "profit_factor": profit_factor,
+
+        "avg_return_pct": avg_return,
+
+        "realized_pnl": total_realized_pnl,
+
+        "final_balance": final_balance,
+
+        "final_equity": final_equity,
+
+        "max_drawdown_pct": max_drawdown
+
+    }
+
+    all_summaries.append(summary)
+
+    # --------------------------------------------------------
+    # 顯示結果
+    # --------------------------------------------------------
+
+    print("\n【交易績效】")
+
+    print(
+        pd.Series(summary).to_string()
+    )
+
+    print("\n【逐筆交易紀錄】")
+
+    if len(trades_df) > 0:
+
+        print(
+            trades_df[
+                [
+                    "direction",
+                    "entry_signal_date",
+                    "entry_date",
+                    "entry_price",
+                    "exit_signal_date",
+                    "exit_date",
+                    "exit_price",
+                    "return_pct",
+                    "pnl_usdt",
+                    "holding_days"
+                ]
+            ].to_string(index=False)
+        )
+
+    else:
+
+        print("目前沒有完成交易。")
+
+    print("\n【未平倉部位】")
+
+    print(open_position)
+
+    print("\n【最後未成交訊號】")
+
+    print(unfilled_pending)
+
+    print("\n【檔案位置】")
+
+    print(trade_path)
+    print(equity_path)
+
+
+# ============================================================
+# 五、BTC、ETH 總結
+# ============================================================
+
+summary_df = pd.DataFrame(all_summaries)
+
+summary_path = os.path.join(
+    OUTPUT_DIR,
+    "MRX_B_UM_backtest_summary.csv"
+)
+
+summary_df.to_csv(
+    summary_path,
+    index=False
+)
+
+print("\n" + "=" * 90)
+print("MRX B 策略｜UM 統一回測完成")
+print("=" * 90)
+
+print(summary_df.to_string(index=False))
+
+print("\n輸出資料夾：")
+print(OUTPUT_DIR)
+
+print("\n總結檔案：")
+print(summary_path)
+
+
+====================================================================================================
+CELL INDEX：308
+命中關鍵字： ['B_BREAKOUT_EMA', 'B_BREAKOUT', 'filter_comparison_final_check', 'DONCHIAN_HIGH20', 'DONCHIAN_LOW20', 'DONCHIAN_HIGH10', 'DONCHIAN_LOW10', 'trades.to_csv', 'to_csv(']
+----------------------------------------------------------------------------------------------------
+
+import os
+import numpy as np
+import pandas as pd
+
+ROOT = "/content/drive/MyDrive/MRX"
+
+DATA_DIR = os.path.join(
+    ROOT, "data/interim/binance_um"
+)
+
+OLD_DIR = os.path.join(
+    ROOT,
+    "outputs/out_of_sample/filter_comparison_final_check"
+)
+
+NEW_DIR = os.path.join(
+    ROOT,
+    "outputs/um_execution_oos_reconciliation_v1"
+)
+
+os.makedirs(NEW_DIR, exist_ok=True)
+
+SYMBOLS = ["BTCUSDT", "ETHUSDT"]
+
+START_DATE = pd.Timestamp("2024-02-22", tz="UTC")
+STARTING_CAPITAL = 100000.0
+POSITION_ALLOCATION = 1.0
+
+
+def load_data(symbol):
+
+    path = os.path.join(
+        DATA_DIR,
+        f"{symbol}_1d_um_merged_raw.csv"
+    )
+
+    df = pd.read_csv(path)
+
+    numeric_time = pd.to_numeric(
+        df["open_time"], errors="coerce"
+    )
+
+    if numeric_time.notna().all():
+        df["open_time"] = pd.to_datetime(
+            numeric_time, unit="ms", utc=True
+        )
+    else:
+        df["open_time"] = pd.to_datetime(
+            df["open_time"], utc=True
+        )
+
+    for col in ["open", "high", "low", "close"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    df = (
+        df.dropna(subset=[
+            "open_time", "open", "high", "low", "close"
+        ])
+        .sort_values("open_time")
+        .drop_duplicates("open_time")
+        .reset_index(drop=True)
+    )
+
+    # 指標使用完整歷史資料暖機
+    df["EMA50"] = df["close"].ewm(
+        span=50, adjust=False, min_periods=50
+    ).mean()
+
+    df["EMA200"] = df["close"].ewm(
+        span=200, adjust=False, min_periods=200
+    ).mean()
+
+    df["DONCHIAN_HIGH20"] = (
+        df["high"].rolling(20).max().shift(1)
+    )
+
+    df["DONCHIAN_LOW20"] = (
+        df["low"].rolling(20).min().shift(1)
+    )
+
+    df["DONCHIAN_HIGH10"] = (
+        df["high"].rolling(10).max().shift(1)
+    )
+
+    df["DONCHIAN_LOW10"] = (
+        df["low"].rolling(10).min().shift(1)
+    )
+
+    return df
+
+
+def run_oos(df, symbol):
+
+    balance = STARTING_CAPITAL
+    position = None
+    pending = None
+
+    trades = []
+    equity_records = []
+
+    for i in range(len(df)):
+
+        row = df.iloc[i]
+        date = row["open_time"]
+
+        # 只在指定起始日之後允許成交
+        if date < START_DATE:
+            continue
+
+        current_open = float(row["open"])
+        current_close = float(row["close"])
+
+        # 1. 處理前一日訊號，於今日開盤成交
+        if pending is not None:
+
+            if pending["action"] == "ENTRY":
+
+                entry_price = current_open
+                quantity = (
+                    balance * POSITION_ALLOCATION
+                    / entry_price
+                )
+
+                position = {
+                    "direction": pending["direction"],
+                    "entry_signal_date": pending["signal_date"],
+                    "entry_date": date,
+                    "entry_price": entry_price,
+                    "quantity": quantity,
+                    "capital_at_entry": balance,
+                    "position_value": (
+                        balance * POSITION_ALLOCATION
+                    )
+                }
+
+            elif pending["action"] == "EXIT":
+
+                if position is None:
+                    raise RuntimeError("出場時沒有持倉")
+
+                sign = (
+                    1 if position["direction"] == "LONG"
+                    else -1
+                )
+
+                pnl = (
+                    position["quantity"]
+                    * (current_open - position["entry_price"])
+                    * sign
+                )
+
+                return_pct = (
+                    sign
+                    * (current_open - position["entry_price"])
+                    / position["entry_price"]
+                    * 100
+                )
+
+                old_balance = balance
+                balance += pnl
+
+                trades.append({
+                    "symbol": symbol,
+                    "direction": position["direction"],
+                    "entry_signal_date": position["entry_signal_date"],
+                    "entry_date": position["entry_date"],
+                    "entry_price": position["entry_price"],
+                    "exit_signal_date": pending["signal_date"],
+                    "exit_date": date,
+                    "exit_price": current_open,
+                    "quantity": position["quantity"],
+                    "capital_at_entry": position["capital_at_entry"],
+                    "position_value": position["position_value"],
+                    "return_pct": return_pct,
+                    "pnl_usdt": pnl,
+                    "balance_before_exit": old_balance,
+                    "balance_after_exit": balance,
+                    "holding_days": (
+                        date - position["entry_date"]
+                    ).days
+                })
+
+                position = None
+
+            pending = None
+
+        # 2. 使用今日完整 K 棒產生下一日訊號
+        cols = [
+            "DONCHIAN_HIGH20",
+            "DONCHIAN_LOW20",
+            "DONCHIAN_HIGH10",
+            "DONCHIAN_LOW10",
+            "EMA50",
+            "EMA200"
+        ]
+
+        ready = all(pd.notna(row[c]) for c in cols)
+
+        if ready:
+
+            if position is not None:
+
+                if (
+                    position["direction"] == "LONG"
+                    and row["low"] < row["DONCHIAN_LOW10"]
+                ):
+                    pending = {
+                        "action": "EXIT",
+                        "signal_date": date
+                    }
+
+                elif (
+                    position["direction"] == "SHORT"
+                    and row["high"] > row["DONCHIAN_HIGH10"]
+                ):
+                    pending = {
+                        "action": "EXIT",
+                        "signal_date": date
+                    }
+
+            else:
+
+                if (
+                    row["high"] > row["DONCHIAN_HIGH20"]
+                    and row["EMA50"] > row["EMA200"]
+                ):
+                    pending = {
+                        "action": "ENTRY",
+                        "direction": "LONG",
+                        "signal_date": date
+                    }
+
+                elif (
+                    row["low"] < row["DONCHIAN_LOW20"]
+                    and row["EMA50"] < row["EMA200"]
+                ):
+                    pending = {
+                        "action": "ENTRY",
+                        "direction": "SHORT",
+                        "signal_date": date
+                    }
+
+        # 3. 每日權益
+        unrealized = 0.0
+        direction = "FLAT"
+
+        if position is not None:
+
+            sign = (
+                1 if position["direction"] == "LONG"
+                else -1
+            )
+
+            unrealized = (
+                position["quantity"]
+                * (current_close - position["entry_price"])
+                * sign
+            )
+
+            direction = position["direction"]
+
+        equity_records.append({
+            "date": date,
+            "close": current_close,
+            "balance": balance,
+            "unrealized_pnl": unrealized,
+            "equity": balance + unrealized,
+            "position": direction
+        })
+
+    trades_df = pd.DataFrame(trades)
+    equity_df = pd.DataFrame(equity_records)
+
+    open_position = None
+
+    if position is not None:
+
+        last_close = float(df.iloc[-1]["close"])
+
+        sign = (
+            1 if position["direction"] == "LONG"
+            else -1
+        )
+
+        unrealized = (
+            position["quantity"]
+            * (last_close - position["entry_price"])
+            * sign
+        )
+
+        open_position = {
+            "direction": position["direction"],
+            "entry_signal_date": position["entry_signal_date"],
+            "entry_date": position["entry_date"],
+            "entry_price": position["entry_price"],
+            "quantity": position["quantity"],
+            "last_close": last_close,
+            "unrealized_pnl": unrealized,
+            "equity": balance + unrealized
+        }
+
+    return trades_df, equity_df, open_position, pending, balance
+
+
+def date_key(series):
+    return pd.to_datetime(
+        series, utc=True
+    ).dt.strftime("%Y-%m-%d")
+
+
+# ============================================================
+# 執行及對照舊版交易訊號
+# ============================================================
+
+for symbol in SYMBOLS:
+
+    print("\n" + "=" * 90)
+    print(symbol, "｜2024-02-22 起始的 UM 同期間重建")
+    print("=" * 90)
+
+    df = load_data(symbol)
+
+    if not (df["open_time"] == START_DATE).any():
+        raise ValueError(
+            f"{symbol} 找不到起始日 {START_DATE}"
+        )
+
+    trades, equity, open_position, pending, balance = (
+        run_oos(df, symbol)
+    )
+
+    # 儲存新版本
+    trade_path = os.path.join(
+        NEW_DIR,
+        f"{symbol}_B_UM_OOS_trades.csv"
+    )
+
+    equity_path = os.path.join(
+        NEW_DIR,
+        f"{symbol}_B_UM_OOS_equity.csv"
+    )
+
+    trades.to_csv(trade_path, index=False)
+    equity.to_csv(equity_path, index=False)
+
+    # 績效統計
+    wins = trades[trades["pnl_usdt"] > 0]
+    losses = trades[trades["pnl_usdt"] < 0]
+
+    gp = wins["pnl_usdt"].sum()
+    gl = abs(losses["pnl_usdt"].sum())
+
+    pf = gp / gl if gl > 0 else np.inf
+
+    equity["peak"] = equity["equity"].cummax()
+    equity["dd_pct"] = (
+        equity["equity"] / equity["peak"] - 1
+    ) * 100
+
+    print("\n【新 UM 同期間績效】")
+    print("交易筆數：", len(trades))
+    print("獲利筆數：", len(wins))
+    print("虧損筆數：", len(losses))
+    print("勝率：", round(
+        len(wins) / len(trades) * 100, 4
+    ) if len(trades) else 0)
+    print("Profit Factor：", round(pf, 4))
+    print("已實現損益：", round(trades["pnl_usdt"].sum(), 4))
+    print("最終資金：", round(balance, 4))
+    print("最終權益：", round(equity.iloc[-1]["equity"], 4))
+    print("最大回撤：", round(equity["dd_pct"].min(), 4))
+
+    print("\n【新 UM 交易訊號日期】")
+    if len(trades):
+        print(trades[[
+            "direction",
+            "entry_signal_date",
+            "exit_signal_date"
+        ]].to_string(index=False))
+
+    # 讀取舊版交易紀錄，對照訊號日期
+    old_path = os.path.join(
+        OLD_DIR,
+        f"{symbol}_B_BREAKOUT_EMA_trades.csv"
+    )
+
+    print("\n【舊版交易紀錄對照】")
+
+    if os.path.exists(old_path):
+
+        old = pd.read_csv(old_path)
+
+        required = [
+            "direction",
+            "entry_signal_date",
+            "exit_signal_date"
+        ]
+
+        if all(c in old.columns for c in required):
+
+            old["entry_signal_date"] = date_key(
+                old["entry_signal_date"]
+            )
+
+            old["exit_signal_date"] = date_key(
+                old["exit_signal_date"]
+            )
+
+            new_compare = trades.copy()
+
+            if len(new_compare):
+                new_compare["entry_signal_date"] = date_key(
+                    new_compare["entry_signal_date"]
+                )
+
+                new_compare["exit_signal_date"] = date_key(
+                    new_compare["exit_signal_date"]
+                )
+
+            old_set = set(
+                zip(
+                    old["direction"],
+                    old["entry_signal_date"],
+                    old["exit_signal_date"]
+                )
+            )
+
+            new_set = set(
+                zip(
+                    new_compare["direction"],
+                    new_compare["entry_signal_date"],
+                    new_compare["exit_signal_date"]
+                )
+            )
+
+            print("舊版交易筆數：", len(old))
+            print("新版交易筆數：", len(new_compare))
+
+            print("\n舊版有、新版沒有：")
+            print(sorted(old_set - new_set))
+
+            print("\n新版有、舊版沒有：")
+            print(sorted(new_set - old_set))
+
+            print("\n完全一致的交易組合：")
+            print(len(old_set & new_set))
+
+        else:
+            print("舊版欄位與預期不同：")
+            print(old.columns.tolist())
+
+    else:
+        print("找不到舊版交易檔案：", old_path)
+
+    print("\n【未平倉部位】")
+    print(open_position)
+
+    print("\n【最後未成交訊號】")
+    print(pending)
+
+    equity.to_csv(equity_path, index=False)
+
+    print("\n新交易檔：", trade_path)
+    print("新資金曲線：", equity_path)
+
+
+print("\n" + "=" * 90)
+print("同期間 UM 重建完成")
+print("輸出資料夾：", NEW_DIR)
+print("=" * 90)
+
+
+====================================================================================================
+CELL INDEX：309
+命中關鍵字： ['B_BREAKOUT_EMA', 'B_BREAKOUT', 'filter_comparison_final_check']
+----------------------------------------------------------------------------------------------------
+import pandas as pd
+import os
+
+BASE = "/content/drive/MyDrive/MRX/outputs"
+
+FILES = {
+    "BTC_OLD": os.path.join(
+        BASE,
+        "out_of_sample/filter_comparison_final_check/"
+        "BTCUSDT_B_BREAKOUT_EMA_trades.csv"
+    ),
+    "BTC_NEW": os.path.join(
+        BASE,
+        "um_execution_oos_reconciliation_v1/"
+        "BTCUSDT_B_UM_OOS_trades.csv"
+    ),
+    "ETH_OLD": os.path.join(
+        BASE,
+        "out_of_sample/filter_comparison_final_check/"
+        "ETHUSDT_B_BREAKOUT_EMA_trades.csv"
+    ),
+    "ETH_NEW": os.path.join(
+        BASE,
+        "um_execution_oos_reconciliation_v1/"
+        "ETHUSDT_B_UM_OOS_trades.csv"
+    ),
+}
+
+for name, path in FILES.items():
+
+    print("\n" + "=" * 100)
+    print(name)
+    print("=" * 100)
+
+    if not os.path.exists(path):
+        print("檔案不存在：", path)
+        continue
+
+    df = pd.read_csv(path)
+
+    print("\n【欄位】")
+    print(df.columns.tolist())
+
+    print("\n【前五筆交易】")
+    print(df.head(5).to_string(index=False))
+
+    print("\n【資料筆數】")
+    print(len(df))
+
+====================================================================================================
+CELL INDEX：310
+命中關鍵字： ['B_BREAKOUT_EMA', 'B_BREAKOUT', 'filter_comparison_final_check', 'DONCHIAN_HIGH20', 'DONCHIAN_LOW20', 'DONCHIAN_HIGH10', 'DONCHIAN_LOW10']
+----------------------------------------------------------------------------------------------------
+
+import pandas as pd
+import os
+
+BASE = "/content/drive/MyDrive/MRX"
+
+SYMBOLS = ["BTCUSDT", "ETHUSDT"]
+
+def load_and_calc(path):
+    df = pd.read_csv(path)
+
+    # 統一時間欄位
+    if "open_time" in df.columns:
+        df["date"] = pd.to_datetime(df["open_time"], utc=True)
+    elif "timestamp" in df.columns:
+        df["date"] = pd.to_datetime(df["timestamp"], utc=True)
+    else:
+        raise ValueError(f"找不到時間欄位：{path}")
+
+    df = df.sort_values("date").drop_duplicates("date").reset_index(drop=True)
+
+    for col in ["open", "high", "low", "close"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    df["EMA50"] = df["close"].ewm(
+        span=50, adjust=False, min_periods=50
+    ).mean()
+
+    df["EMA200"] = df["close"].ewm(
+        span=200, adjust=False, min_periods=200
+    ).mean()
+
+    df["DONCHIAN_HIGH20"] = (
+        df["high"].rolling(20).max().shift(1)
+    )
+    df["DONCHIAN_LOW20"] = (
+        df["low"].rolling(20).min().shift(1)
+    )
+    df["DONCHIAN_HIGH10"] = (
+        df["high"].rolling(10).max().shift(1)
+    )
+    df["DONCHIAN_LOW10"] = (
+        df["low"].rolling(10).min().shift(1)
+    )
+
+    df["LONG_ENTRY"] = (
+        (df["high"] > df["DONCHIAN_HIGH20"]) &
+        (df["EMA50"] > df["EMA200"])
+    )
+
+    df["SHORT_ENTRY"] = (
+        (df["low"] < df["DONCHIAN_LOW20"]) &
+        (df["EMA50"] < df["EMA200"])
+    )
+
+    df["LONG_EXIT"] = (
+        df["low"] < df["DONCHIAN_LOW10"]
+    )
+
+    df["SHORT_EXIT"] = (
+        df["high"] > df["DONCHIAN_HIGH10"]
+    )
+
+    return df.set_index("date")
+
+
+for symbol in SYMBOLS:
+
+    print("\n" + "=" * 110)
+    print(symbol)
+    print("=" * 110)
+
+    spot_path = (
+        f"{BASE}/data/processed/crypto/"
+        f"{symbol}_1d_standardized.csv"
+    )
+
+    um_path = (
+        f"{BASE}/data/interim/binance_um/"
+        f"{symbol}_1d_um_merged_raw.csv"
+    )
+
+    old_path = (
+        f"{BASE}/outputs/out_of_sample/"
+        f"filter_comparison_final_check/"
+        f"{symbol}_B_BREAKOUT_EMA_trades.csv"
+    )
+
+    spot = load_and_calc(spot_path)
+    um = load_and_calc(um_path)
+    old = pd.read_csv(old_path)
+
+    for col in ["entry_signal_date", "exit_signal_date"]:
+        old[col] = pd.to_datetime(old[col], utc=True)
+
+    print("\n【舊版訊號日期在 Spot / UM 上的條件檢查】")
+
+    for _, trade in old.iterrows():
+
+        entry_date = trade["entry_signal_date"]
+        exit_date = trade["exit_signal_date"]
+        direction = trade["direction"]
+
+        entry_flag = (
+            "LONG_ENTRY" if direction == "LONG"
+            else "SHORT_ENTRY"
+        )
+
+        exit_flag = (
+            "LONG_EXIT" if direction == "LONG"
+            else "SHORT_EXIT"
+        )
+
+        print(
+            f"\n{direction} | "
+            f"進場訊號 {entry_date.date()} | "
+            f"出場訊號 {exit_date.date()}"
+        )
+
+        for label, df in [("SPOT", spot), ("UM", um)]:
+
+            print(f"  [{label}]")
+
+            for date, flag, name in [
+                (entry_date, entry_flag, "進場"),
+                (exit_date, exit_flag, "出場")
+            ]:
+
+                if date not in df.index:
+                    print(f"    {name}：日期不存在")
+                    continue
+
+                row = df.loc[date]
+
+                print(
+                    f"    {name}：{bool(row[flag])} | "
+                    f"Open={row['open']:.4f} | "
+                    f"High={row['high']:.4f} | "
+                    f"Low={row['low']:.4f} | "
+                    f"Close={row['close']:.4f}"
+                )
+
+    print("\n【檢查完成】")
+
+
+====================================================================================================
+CELL INDEX：311
+命中關鍵字： ['B_BREAKOUT_EMA', 'B_BREAKOUT', 'filter_comparison_final_check', 'DONCHIAN_HIGH20', 'DONCHIAN_LOW20', 'DONCHIAN_HIGH10', 'DONCHIAN_LOW10']
+----------------------------------------------------------------------------------------------------
+
+import pandas as pd
+import os
+
+BASE = "/content/drive/MyDrive/MRX"
+SYMBOLS = ["BTCUSDT", "ETHUSDT"]
+
+
+def parse_time_column(series):
+
+    # 先判斷是否為數字時間戳
+    numeric = pd.to_numeric(series, errors="coerce")
+
+    if numeric.notna().mean() > 0.95:
+
+        sample = numeric.dropna().iloc[0]
+
+        if sample > 1e17:
+            unit = "ns"
+        elif sample > 1e14:
+            unit = "us"
+        elif sample > 1e11:
+            unit = "ms"
+        else:
+            unit = "s"
+
+        return pd.to_datetime(
+            numeric, unit=unit, utc=True
+        )
+
+    # 非數字則視為日期字串
+    return pd.to_datetime(series, utc=True)
+
+
+def load_and_calc(path):
+
+    df = pd.read_csv(path)
+
+    print("\n檔案：", os.path.basename(path))
+    print("原始 open_time dtype：", df["open_time"].dtype)
+    print("原始 open_time 範例：", df["open_time"].head(3).tolist())
+
+    df["date"] = parse_time_column(df["open_time"])
+
+    for col in ["open", "high", "low", "close"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    df = (
+        df.sort_values("date")
+        .drop_duplicates("date")
+        .reset_index(drop=True)
+    )
+
+    print(
+        "解析後日期範圍：",
+        df["date"].min(),
+        "至",
+        df["date"].max()
+    )
+
+    df["EMA50"] = df["close"].ewm(
+        span=50, adjust=False, min_periods=50
+    ).mean()
+
+    df["EMA200"] = df["close"].ewm(
+        span=200, adjust=False, min_periods=200
+    ).mean()
+
+    df["DONCHIAN_HIGH20"] = (
+        df["high"].rolling(20).max().shift(1)
+    )
+
+    df["DONCHIAN_LOW20"] = (
+        df["low"].rolling(20).min().shift(1)
+    )
+
+    df["DONCHIAN_HIGH10"] = (
+        df["high"].rolling(10).max().shift(1)
+    )
+
+    df["DONCHIAN_LOW10"] = (
+        df["low"].rolling(10).min().shift(1)
+    )
+
+    df["LONG_ENTRY"] = (
+        (df["high"] > df["DONCHIAN_HIGH20"]) &
+        (df["EMA50"] > df["EMA200"])
+    )
+
+    df["SHORT_ENTRY"] = (
+        (df["low"] < df["DONCHIAN_LOW20"]) &
+        (df["EMA50"] < df["EMA200"])
+    )
+
+    df["LONG_EXIT"] = (
+        df["low"] < df["DONCHIAN_LOW10"]
+    )
+
+    df["SHORT_EXIT"] = (
+        df["high"] > df["DONCHIAN_HIGH10"]
+    )
+
+    return df.set_index("date")
+
+
+for symbol in SYMBOLS:
+
+    print("\n" + "=" * 110)
+    print(symbol)
+    print("=" * 110)
+
+    spot_path = (
+        f"{BASE}/data/processed/crypto/"
+        f"{symbol}_1d_standardized.csv"
+    )
+
+    um_path = (
+        f"{BASE}/data/interim/binance_um/"
+        f"{symbol}_1d_um_merged_raw.csv"
+    )
+
+    old_path = (
+        f"{BASE}/outputs/out_of_sample/"
+        f"filter_comparison_final_check/"
+        f"{symbol}_B_BREAKOUT_EMA_trades.csv"
+    )
+
+    spot = load_and_calc(spot_path)
+    um = load_and_calc(um_path)
+
+    old = pd.read_csv(old_path)
+
+    for col in ["entry_signal_date", "exit_signal_date"]:
+        old[col] = pd.to_datetime(old[col], utc=True)
+
+    print("\n【舊版訊號日期在 Spot / UM 上的條件檢查】")
+
+    for _, trade in old.iterrows():
+
+        entry_date = trade["entry_signal_date"]
+        exit_date = trade["exit_signal_date"]
+        direction = trade["direction"]
+
+        entry_flag = (
+            "LONG_ENTRY" if direction == "LONG"
+            else "SHORT_ENTRY"
+        )
+
+        exit_flag = (
+            "LONG_EXIT" if direction == "LONG"
+            else "SHORT_EXIT"
+        )
+
+        print(
+            f"\n{direction} | "
+            f"進場 {entry_date.date()} | "
+            f"出場 {exit_date.date()}"
+        )
+
+        for label, df in [("SPOT", spot), ("UM", um)]:
+
+            print(f"  [{label}]")
+
+            for date, flag, name in [
+                (entry_date, entry_flag, "進場"),
+                (exit_date, exit_flag, "出場")
+            ]:
+
+                if date not in df.index:
+                    print(f"    {name}：日期不存在")
+                    continue
+
+                row = df.loc[date]
+
+                print(
+                    f"    {name}：{bool(row[flag])} | "
+                    f"Close={row['close']:.4f} | "
+                    f"EMA50={row['EMA50']:.4f} | "
+                    f"EMA200={row['EMA200']:.4f}"
+                )
+
+    print("\n完成：", symbol)
+
+
+====================================================================================================
+CELL INDEX：312
+命中關鍵字： ['B_BREAKOUT_EMA', 'B_BREAKOUT', 'filter_comparison_final_check', 'DONCHIAN_HIGH10', 'DONCHIAN_LOW10']
+----------------------------------------------------------------------------------------------------
+
+import pandas as pd
+import os
+
+BASE = "/content/drive/MyDrive/MRX"
+SYMBOLS = ["BTCUSDT", "ETHUSDT"]
+
+
+def load_data(path):
+
+    df = pd.read_csv(path)
+
+    numeric = pd.to_numeric(df["open_time"], errors="coerce")
+
+    if numeric.notna().mean() > 0.95:
+        sample = numeric.dropna().iloc[0]
+        unit = (
+            "ns" if sample > 1e17 else
+            "us" if sample > 1e14 else
+            "ms" if sample > 1e11 else "s"
+        )
+        df["date"] = pd.to_datetime(
+            numeric, unit=unit, utc=True
+        )
+    else:
+        df["date"] = pd.to_datetime(
+            df["open_time"], utc=True
+        )
+
+    for col in ["open", "high", "low", "close"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    df = (
+        df.sort_values("date")
+        .drop_duplicates("date")
+        .reset_index(drop=True)
+    )
+
+    df["DONCHIAN_HIGH10"] = (
+        df["high"].rolling(10).max().shift(1)
+    )
+    df["DONCHIAN_LOW10"] = (
+        df["low"].rolling(10).min().shift(1)
+    )
+
+    df["LONG_EXIT"] = (
+        df["low"] < df["DONCHIAN_LOW10"]
+    )
+
+    df["SHORT_EXIT"] = (
+        df["high"] > df["DONCHIAN_HIGH10"]
+    )
+
+    return df.set_index("date")
+
+
+for symbol in SYMBOLS:
+
+    print("\n" + "=" * 110)
+    print(symbol)
+    print("=" * 110)
+
+    spot = load_data(
+        f"{BASE}/data/processed/crypto/"
+        f"{symbol}_1d_standardized.csv"
+    )
+
+    um = load_data(
+        f"{BASE}/data/interim/binance_um/"
+        f"{symbol}_1d_um_merged_raw.csv"
+    )
+
+    old = pd.read_csv(
+        f"{BASE}/outputs/out_of_sample/"
+        f"filter_comparison_final_check/"
+        f"{symbol}_B_BREAKOUT_EMA_trades.csv"
+    )
+
+    for col in ["entry_signal_date", "entry_date",
+                "exit_signal_date", "exit_date"]:
+        old[col] = pd.to_datetime(old[col], utc=True)
+
+    for i, trade in old.iterrows():
+
+        direction = trade["direction"]
+        exit_flag = (
+            "LONG_EXIT" if direction == "LONG"
+            else "SHORT_EXIT"
+        )
+
+        # 進場日之後才開始檢查出場
+        start = trade["entry_date"]
+        end = trade["exit_signal_date"]
+
+        print(
+            f"\n交易 {i+1} | {direction} | "
+            f"進場訊號 {trade['entry_signal_date'].date()} | "
+            f"舊版出場訊號 {end.date()}"
+        )
+
+        for label, df in [("SPOT", spot), ("UM", um)]:
+
+            section = df.loc[
+                (df.index > start) &
+                (df.index <= end)
+            ]
+
+            triggered = section[
+                section[exit_flag]
+            ]
+
+            if len(triggered) == 0:
+                print(f"  {label}：舊版出場日前沒有出場觸發")
+            else:
+                first_date = triggered.index[0]
+                print(
+                    f"  {label}：最早出場觸發 "
+                    f"{first_date.date()} | "
+                    f"共觸發 {len(triggered)} 天"
+                )
+
+                print(
+                    "    最早觸發 Donchian：",
+                    round(
+                        triggered.iloc[0][
+                            "DONCHIAN_LOW10"
+                            if direction == "LONG"
+                            else "DONCHIAN_HIGH10"
+                        ], 4
+                    )
+                )
+
+
+====================================================================================================
+CELL INDEX：313
+命中關鍵字： ['B_BREAKOUT_EMA', 'B_BREAKOUT', 'DONCHIAN_HIGH10', 'DONCHIAN_LOW10']
+----------------------------------------------------------------------------------------------------
+import os
+import re
+
+BASE = "/content/drive/MyDrive/MRX"
+
+keywords = [
+    "DONCHIAN_LOW10",
+    "DONCHIAN_HIGH10",
+    "LONG_EXIT",
+    "SHORT_EXIT",
+    "B_BREAKOUT_EMA",
+]
+
+print("=" * 100)
+print("搜尋舊版 B 策略回測程式")
+print("=" * 100)
+
+for root, dirs, files in os.walk(BASE):
+
+    dirs[:] = [
+        d for d in dirs
+        if d not in [
+            ".ipynb_checkpoints",
+            "__pycache__"
+        ]
+    ]
+
+    for filename in files:
+
+        if not filename.endswith((".py", ".ipynb")):
+            continue
+
+        path = os.path.join(root, filename)
+
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                content = f.read()
+        except:
+            continue
+
+        matched = [
+            k for k in keywords
+            if k in content
+        ]
+
+        if matched:
+
+            print("\n檔案：", path)
+            print("命中關鍵字：", matched)
+
+            lines = content.splitlines()
+
+            for i, line in enumerate(lines):
+
+                if any(k in line for k in keywords):
+
+                    start = max(0, i - 4)
+                    end = min(len(lines), i + 7)
+
+                    print("-" * 80)
+
+                    for j in range(start, end):
+                        print(
+                            f"{j+1:04d}: {lines[j]}"
+                        )
+
+====================================================================================================
+CELL INDEX：314
+命中關鍵字： ['B_BREAKOUT_EMA', 'B_BREAKOUT', 'DONCHIAN_HIGH10', 'DONCHIAN_LOW10']
+----------------------------------------------------------------------------------------------------
+import os
+
+BASE = "/content/drive/MyDrive/MRX"
+
+keywords = [
+    "DONCHIAN_LOW10",
+    "DONCHIAN_HIGH10",
+    "LONG_EXIT",
+    "SHORT_EXIT",
+    "B_BREAKOUT_EMA",
+]
+
+print("=" * 100)
+print("搜尋舊版 B 策略回測程式")
+print("=" * 100)
+
+found_files = 0
+
+for root, dirs, files in os.walk(BASE):
+
+    dirs[:] = [
+        d for d in dirs
+        if d not in [".ipynb_checkpoints", "__pycache__"]
+    ]
+
+    for filename in files:
+
+        if not filename.endswith((".py", ".ipynb")):
+            continue
+
+        path = os.path.join(root, filename)
+
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                content = f.read()
+        except Exception:
+            continue
+
+        matched = [k for k in keywords if k in content]
+
+        if matched:
+            found_files += 1
+
+            print("\n檔案：", path)
+            print("命中關鍵字：", matched)
+
+            lines = content.splitlines()
+
+            for i, line in enumerate(lines):
+
+                if any(k in line for k in keywords):
+
+                    start = max(0, i - 5)
+                    end = min(len(lines), i + 10)
+
+                    print("-" * 80)
+
+                    for j in range(start, end):
+                        print(f"{j+1:04d}: {lines[j]}")
+
+print("\n搜尋完成")
+print("找到相關檔案數量：", found_files)
+
+====================================================================================================
+CELL INDEX：318
+命中關鍵字： ['B_BREAKOUT_EMA', 'B_BREAKOUT', 'DONCHIAN_HIGH10', 'DONCHIAN_LOW10']
+----------------------------------------------------------------------------------------------------
+import os
+
+BASE = "/content/drive/MyDrive/MRX"
+
+keywords = [
+    "DONCHIAN_LOW10",
+    "DONCHIAN_HIGH10",
+    "LONG_EXIT",
+    "SHORT_EXIT",
+    "B_BREAKOUT_EMA",
+]
+
+print("=" * 100)
+print("搜尋舊版 B 策略回測程式")
+print("=" * 100)
+
+found_files = 0
+
+for root, dirs, files in os.walk(BASE):
+
+    dirs[:] = [
+        d for d in dirs
+        if d not in [".ipynb_checkpoints", "__pycache__"]
+    ]
+
+    for filename in files:
+
+        if not filename.endswith((".py", ".ipynb")):
+            continue
+
+        path = os.path.join(root, filename)
+
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                content = f.read()
+        except Exception:
+            continue
+
+        matched = [k for k in keywords if k in content]
+
+        if matched:
+            found_files += 1
+
+            print("\n檔案：", path)
+            print("命中關鍵字：", matched)
+
+            lines = content.splitlines()
+
+            for i, line in enumerate(lines):
+
+                if any(k in line for k in keywords):
+
+                    start = max(0, i - 5)
+                    end = min(len(lines), i + 10)
+
+                    print("-" * 80)
+
+                    for j in range(start, end):
+                        print(f"{j+1:04d}: {lines[j]}")
+
+print("\n搜尋完成")
+print("找到相關檔案數量：", found_files)
+
+====================================================================================================
+CELL INDEX：320
+命中關鍵字： ['B_BREAKOUT_EMA', 'B_BREAKOUT', 'DONCHIAN_HIGH10', 'DONCHIAN_LOW10']
+----------------------------------------------------------------------------------------------------
+import json
+import os
+
+path = "/content/drive/MyDrive/Colab Notebooks/MRX_01_Data_Collection.ipynb"
+
+with open(path, "r", encoding="utf-8") as f:
+    notebook = json.load(f)
+
+keywords = [
+    "B_BREAKOUT_EMA",
+    "DONCHIAN_LOW10",
+    "DONCHIAN_HIGH10",
+    "LONG_EXIT",
+    "SHORT_EXIT",
+    "backtest",
+]
+
+print("=" * 100)
+print("MRX_01_Data_Collection.ipynb 內容搜尋")
+print("=" * 100)
+
+for i, cell in enumerate(notebook["cells"]):
+
+    source = "".join(cell.get("source", []))
+
+    matched = [k for k in keywords if k.lower() in source.lower()]
+
+    if matched:
+        print(f"\nCell {i}")
+        print("命中：", matched)
+        print("-" * 80)
+        print(source[:5000])
+
+print("\n搜尋完成")
+
+====================================================================================================
+CELL INDEX：322
+命中關鍵字： ['B_BREAKOUT_EMA', 'B_BREAKOUT', 'DONCHIAN_HIGH20']
+----------------------------------------------------------------------------------------------------
+# ============================================================
+# MRX：重新掛載雲端 + 擷取舊版 B 策略程式碼
+# 只讀取，不執行回測、不修改策略、不覆寫原始資料
+# ============================================================
+
+from google.colab import drive
+from pathlib import Path
+import json
+import os
+
+# ------------------------------------------------------------
+# 1. 重新掛載 Google Drive
+# ------------------------------------------------------------
+
+print("=" * 80)
+print("一、重新掛載 Google Drive")
+print("=" * 80)
+
+drive.mount("/content/drive", force_remount=True)
+
+BASE = Path("/content/drive/MyDrive/MRX")
+
+print("\n【雲端掛載檢查】")
+print("Drive 存在：", Path("/content/drive/MyDrive").exists())
+print("MRX 存在：", BASE.exists())
+
+if not BASE.exists():
+    raise FileNotFoundError("找不到 MRX 資料夾，請確認 Google Drive 帳號。")
+
+print("\n【MRX 根目錄】")
+for item in sorted(BASE.iterdir()):
+    print(("📁 " if item.is_dir() else "📄 ") + item.name)
+
+# ------------------------------------------------------------
+# 2. 找到原始 Colab 筆記本
+# ------------------------------------------------------------
+
+NOTEBOOK_PATH = (
+    Path("/content/drive/MyDrive/Colab Notebooks")
+    / "MRX_01_Data_Collection.ipynb"
+)
+
+print("\n" + "=" * 80)
+print("二、筆記本檢查")
+print("=" * 80)
+
+print("筆記本路徑：", NOTEBOOK_PATH)
+print("檔案存在：", NOTEBOOK_PATH.exists())
+
+if not NOTEBOOK_PATH.exists():
+    raise FileNotFoundError("找不到 MRX_01_Data_Collection.ipynb")
+
+with open(NOTEBOOK_PATH, "r", encoding="utf-8") as f:
+    notebook = json.load(f)
+
+cells = notebook.get("cells", [])
+
+print("總 Cell 數量：", len(cells))
+
+# ------------------------------------------------------------
+# 3. 擷取 Cell 20 完整程式碼
+# ------------------------------------------------------------
+
+print("\n" + "=" * 80)
+print("三、Cell 20 完整程式碼")
+print("=" * 80)
+
+if len(cells) > 20:
+    cell20 = cells[20]
+    source20 = "".join(cell20.get("source", []))
+
+    print("Cell 類型：", cell20.get("cell_type"))
+    print("-" * 80)
+    print(source20)
+else:
+    source20 = ""
+    print("筆記本不存在 Cell 20")
+
+# ------------------------------------------------------------
+# 4. 搜尋 B 策略與回測引擎相關 Cell
+# ------------------------------------------------------------
+
+print("\n" + "=" * 80)
+print("四、搜尋 B_BREAKOUT_EMA 與回測引擎")
+print("=" * 80)
+
+b_keywords = [
+    "B_BREAKOUT_EMA",
+    "B_BREAKOUT",
+    "B_UM_OOS",
+    "B_STRATEGY"
+]
+
+engine_keywords = [
+    "backtest",
+    "position",
+    "pending",
+    "entry_signal_date",
+    "exit_signal_date"
+]
+
+candidates = []
+
+for i, cell in enumerate(cells):
+
+    if cell.get("cell_type") != "code":
+        continue
+
+    source = "".join(cell.get("source", []))
+    upper = source.upper()
+
+    b_hits = [k for k in b_keywords if k.upper() in upper]
+
+    has_engine = any(k in source.lower() for k in engine_keywords)
+
+    has_indicators = (
+        "DONCHIAN_HIGH20" in upper
+        and "EMA50" in upper
+        and "EMA200" in upper
+    )
+
+    if b_hits or (has_engine and has_indicators):
+        candidates.append({
+            "index": i,
+            "source": source,
+            "b_hits": b_hits,
+            "has_engine": has_engine,
+            "has_indicators": has_indicators
+        })
+
+print("找到候選 Cell 數量：", len(candidates))
+
+for item in candidates:
+    print(
+        f"Cell {item['index']} | "
+        f"B 關鍵字：{item['b_hits']} | "
+        f"回測相關：{item['has_engine']} | "
+        f"EMA/Donchian：{item['has_indicators']} | "
+        f"程式碼長度：{len(item['source'])}"
+    )
+
+# ------------------------------------------------------------
+# 5. 完整輸出真正值得檢查的候選程式碼
+# ------------------------------------------------------------
+
+print("\n" + "=" * 80)
+print("五、候選程式碼完整內容")
+print("=" * 80)
+
+selected = []
+
+for item in candidates:
+
+    source = item["source"]
+    lower = source.lower()
+
+    # 優先選出有 B 策略名稱且包含回測流程的 Cell
+    exact_b_engine = (
+        len(item["b_hits"]) > 0
+        and item["has_engine"]
+    )
+
+    # 也保留包含指標與持倉管理邏輯的候選程式
+    generic_engine = (
+        item["has_indicators"]
+        and item["has_engine"]
+        and any(x in lower for x in [
+            "def ",
+            "position =",
+            "pending ="
+        ])
+    )
+
+    if exact_b_engine or generic_engine:
+        selected.append(item)
+
+for item in selected:
+
+    print("\n" + "#" * 80)
+    print(f"CELL {item['index']}")
+    print("#" * 80)
+    print(item["source"])
+
+if not selected:
+    print("沒有找到符合條件的完整回測程式，請保留候選 Cell 清單。")
+
+# ------------------------------------------------------------
+# 6. 保存擷取報告，避免輸出遺失
+# ------------------------------------------------------------
+
+REPORT_DIR = BASE / "outputs" / "diagnostics"
+REPORT_DIR.mkdir(parents=True, exist_ok=True)
+
+report_path = REPORT_DIR / "old_B_strategy_source_extract.txt"
+
+with open(report_path, "w", encoding="utf-8") as f:
+
+    f.write("MRX 舊版 B 策略程式碼擷取報告\n")
+    f.write("=" * 80 + "\n\n")
+
+    f.write("【Cell 20 完整程式碼】\n")
+    f.write(source20)
+    f.write("\n\n")
+
+    f.write("【候選 Cell 清單】\n")
+
+    for item in candidates:
+        f.write(
+            f"Cell {item['index']} | "
+            f"B={item['b_hits']} | "
+            f"engine={item['has_engine']} | "
+            f"indicators={item['has_indicators']}\n"
+        )
+
+    f.write("\n\n【候選回測程式碼】\n")
+
+    for item in selected:
+        f.write("\n" + "#" * 80 + "\n")
+        f.write(f"CELL {item['index']}\n")
+        f.write("#" * 80 + "\n")
+        f.write(item["source"])
+        f.write("\n")
+
+print("\n" + "=" * 80)
+print("六、擷取完成")
+print("=" * 80)
+print("報告已保存：")
+print(report_path)
+print("報告大小：", report_path.stat().st_size, "bytes")
+
+====================================================================================================
+搜尋完成
+符合條件的 Cell 數量： 124
+Cell Index： [1, 3, 6, 7, 8, 9, 10, 15, 17, 20, 21, 36, 38, 39, 42, 44, 46, 47, 48, 49, 51, 52, 53, 54, 55, 56, 57, 59, 60, 62, 63, 64, 65, 66, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 87, 88, 90, 92, 93, 94, 116, 117, 118, 151, 152, 190, 197, 201, 202, 209, 210, 211, 212, 213, 232, 234, 237, 239, 249, 250, 252, 253, 256, 257, 258, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269, 270, 271, 272, 273, 274, 275, 276, 277, 279, 280, 281, 288, 289, 290, 291, 293, 294, 295, 296, 297, 298, 299, 300, 306, 307, 308, 309, 310, 311, 312, 313, 314, 318, 320, 322]
